@@ -1,0 +1,27 @@
+name: HUVVAN CONNECT CI Validation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - run: npm ci
+      - name: Empty Source File Check
+        run: |
+          if [ -n "$(find convex src tests -type f -size 0)" ]; then
+            echo "Unexpected empty source file detected"
+            exit 1
+          fi
+      - run: npm run typecheck
+      - run: npm test
+      - run: npx vite build
+
