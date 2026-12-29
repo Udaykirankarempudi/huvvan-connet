@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import {
   ArrowRight,
@@ -22,15 +22,25 @@ import {
 import { api } from '../lib/api';
 import type { Id } from '../../../backend/convex/_generated/dataModel';
 import { getSessionToken, setSessionToken } from '../lib/session';
-import { formatCurrencyINR, formatDate, formatDateOnlyDDMMYYYY, formatDateTime, timestampToIstDateOnly } from '../lib/format';
+import {
+  formatCurrencyINR,
+  formatDate,
+  formatDateOnlyDDMMYYYY,
+  formatDateTime,
+  formatTime12hIst,
+  formatTimestampIst,
+  timestampToIstDateOnly,
+} from '../lib/format';
 import { downloadTicketPdf } from '../lib/ticketPdf';
 import { AppShell } from '../components/AppShell';
-import { StatCard } from '../components/StatCard';
+import { SignatureHeroPanel } from '../components/dashboard/SignatureHeroPanel';
+import { UnifiedMetricsStrip } from '../components/dashboard/UnifiedMetricsStrip';
 import { StatusBadge } from '../components/StatusBadge';
 import { EmptyState } from '../components/EmptyState';
 import { Dialog } from '../components/Dialog';
 import { QrCodeDisplay } from '../components/QrCodeDisplay';
-import { ClerkEmailLinkCard } from '../components/ClerkEmailLinkCard';
+import { StudentSecurityCard } from '../components/StudentSecurityCard';
+import { ThreeStepRegistrationDialog } from '../components/ThreeStepRegistrationDialog';
 import { EventCard } from '../components/EventCard';
 import { Toast, type ToastMessage } from '../components/Toast';
 import { SearchInput, Tabs } from '../components/FormControls';
@@ -63,6 +73,7 @@ export const StudentDashboard: React.FC = () => {
   const generateUploadUrl = useMutation(api.payments.generateProofUploadUrl);
   const submitPaymentProof = useMutation(api.payments.submitPaymentProof);
   const markRead = useMutation(api.operations.markNotificationRead);
+  const markCategoryRead = useMutation(api.operations.markNotificationsByCategoryRead);
   const markAllRead = useMutation(api.operations.markAllNotificationsRead);
   const updateProfile = useMutation(api.auth.updateMyProfile);
 
@@ -104,6 +115,96 @@ export const StudentDashboard: React.FC = () => {
     [registrations]
   );
 
+  const [isPageVisible, setIsPageVisible] = useState(
+    () => (typeof document === 'undefined' ? true : !document.hidden)
+  );
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibilityChange = () => setIsPageVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
+  const unreadList = useMemo(
+    () => (notifications ?? []).filter((n) => !n.read),
+    [notifications]
+  );
+  const unreadCount = unreadList.length;
+  const unreadEvents = unreadList.filter((n) => n.category === 'event').length;
+  const unreadRegistrations = unreadList.filter((n) => n.category === 'registration').length;
+  const unreadPayments = unreadList.filter(
+    (n) => n.category === 'payment' || n.category === 'refund'
+  ).length;
+  const unreadDigitalTickets = unreadList.filter((n) => n.category === 'ticket').length;
+  const unreadAttendance = unreadList.filter((n) => n.category === 'attendance').length;
+  const unreadTickets = unreadDigitalTickets + unreadAttendance;
+
+  // Automatically clear unread badge when the Student opens or is actively viewing a sidebar tab
+  useEffect(() => {
+    if (!sessionToken || !notifications || !me || me.role !== 'student') return;
+    if (!isPageVisible) return;
+    const catMap: Record<string, string[] | null> = {
+      events: ['event'],
+      registrations: ['registration'],
+      payments: ['payment', 'refund'],
+      notifications: null,
+    };
+    if (!(tab in catMap)) return;
+    const allowedCats = catMap[tab];
+    const relevant = unreadList.filter(
+      (n) => !allowedCats || allowedCats.includes(n.category)
+    );
+    if (relevant.length === 0) return;
+    const maxCreatedAt = Math.max(...relevant.map((n) => n.createdAt));
+    void markCategoryRead({
+      sessionToken,
+      tab: tab as 'events' | 'registrations' | 'payments' | 'notifications',
+      upToCreatedAt: maxCreatedAt,
+    }).catch(() => {});
+  }, [tab, unreadList, sessionToken, notifications, me, isPageVisible, markCategoryRead]);
+
+  // Independently mark My Digital Tickets and Attendance History seen only after records load & render while visible
+  useEffect(() => {
+    if (!sessionToken || !notifications || !me || me.role !== 'student') return;
+    if (tab !== 'tickets' || !isPageVisible) return;
+
+    const isTicketsSubTab = ticketSubTab === 'tickets';
+    const isSubTabLoaded = isTicketsSubTab ? tickets !== undefined : attendanceHistory !== undefined;
+    if (!isSubTabLoaded) return;
+
+    const targetCategory = isTicketsSubTab ? 'ticket' : 'attendance';
+    const relevant = unreadList.filter((n) => n.category === targetCategory);
+    if (relevant.length === 0) return;
+
+    const maxCreatedAt = Math.max(...relevant.map((n) => n.createdAt));
+    const apiTab = isTicketsSubTab ? 'digital_tickets' : 'attendance';
+    let cancelled = false;
+    const rafId = window.requestAnimationFrame(() => {
+      if (cancelled || document.hidden) return;
+      void markCategoryRead({
+        sessionToken,
+        tab: apiTab,
+        upToCreatedAt: maxCreatedAt,
+      }).catch(() => {});
+    });
+
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [
+    tab,
+    ticketSubTab,
+    tickets,
+    attendanceHistory,
+    unreadList,
+    sessionToken,
+    notifications,
+    me,
+    isPageVisible,
+    markCategoryRead,
+  ]);
+
   if (!sessionToken || me === null) {
     return <PermissionDeniedState message="Sign in with your verified student account to access the Student Portal." />;
   }
@@ -120,12 +221,15 @@ export const StudentDashboard: React.FC = () => {
   }
 
   const handleLogout = async () => {
-    await logoutMutation({ sessionToken });
+    try {
+      if (sessionToken) await logoutMutation({ sessionToken });
+    } catch {
+      // Proceed with local cleanup even if backend revocation fails
+    }
     setSessionToken(null);
-    window.location.href = '/login.html';
+    window.location.href = '/student/login/';
   };
 
-  const unreadCount = (notifications ?? []).filter((n) => !n.read).length;
   const pendingPaymentCount = (registrations ?? []).filter(
     (r) =>
       r.status !== 'rejected' &&
@@ -294,8 +398,13 @@ export const StudentDashboard: React.FC = () => {
     ctx.fillText(`Participant: ${ticket.studentName}`, 32, 222);
     ctx.fillText(`Institution: ${ticket.institution}`, 32, 256);
     ctx.fillText(`Department: ${ticket.department} • ${ticket.academicYear}`, 32, 290);
-    ctx.fillText(`Venue: ${ticket.eventVenue}`, 32, 324);
-    ctx.fillText(`Date: ${formatDateTime(ticket.eventStartAt)}`, 32, 358);
+    ctx.fillText(`Venue: ${ticket.eventVenue}`, 32, 316);
+    const progDate = ticket.programDate || ticket.eventStartDate || timestampToIstDateOnly(ticket.eventStartAt);
+    const progTime = ticket.programStartTime
+      ? `${formatTime12hIst(ticket.programStartTime)}${ticket.programEndTime ? ` – ${formatTime12hIst(ticket.programEndTime)}` : ''}`
+      : 'Pending Schedule';
+    ctx.fillText(`Date: ${progDate ? formatDateOnlyDDMMYYYY(progDate) : '—'} • ${progTime}`, 32, 348);
+    ctx.fillText(`Check-In Opens: ${ticket.checkInOpenAt ? formatTimestampIst(ticket.checkInOpenAt) : 'Pending Program Schedule'}`, 32, 380);
 
     const img = new Image();
     img.onload = () => {
@@ -314,7 +423,6 @@ export const StudentDashboard: React.FC = () => {
   return (
     <AppShell
       title="Student Portal"
-      subtitle="Connect. Innovate. Build. Grow."
       role="student"
       userName={me.fullName}
       userEmail={me.email}
@@ -323,69 +431,52 @@ export const StudentDashboard: React.FC = () => {
       onLogout={handleLogout}
       unreadNotifications={unreadCount}
       onOpenNotifications={() => setTab('notifications')}
+      bellDotOnly
       navItems={[
         { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-        { id: 'events', label: 'Explore Events', icon: Compass },
-        { id: 'registrations', label: 'My Registrations', icon: FileText, badge: (registrations ?? []).length },
-        { id: 'payments', label: 'My Payments', icon: CreditCard, badge: pendingPaymentCount },
-        { id: 'tickets', label: 'My Tickets', icon: Ticket, badge: issuedTickets.length },
+        { id: 'events', label: 'Explore Events', icon: Compass, badge: unreadEvents },
+        { id: 'registrations', label: 'My Registrations', icon: FileText, badge: unreadRegistrations },
+        { id: 'payments', label: 'My Payments', icon: CreditCard, badge: unreadPayments },
+        { id: 'tickets', label: 'My Tickets', icon: Ticket, badge: unreadTickets },
         { id: 'notifications', label: 'Notifications', icon: Bell, badge: unreadCount },
         { id: 'profile', label: 'My Profile', icon: User },
       ]}
     >
       <Toast toast={toast} onDismiss={() => setToast(null)} />
 
-      {!me.emailVerified || !me.phoneVerified ? (
-        <div className="mb-5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
-          <strong>Account Verification Required:</strong> Complete both email and mobile OTP verification before submitting event registrations or payment proofs.
-        </div>
-      ) : null}
-
       {tab === 'dashboard' && (
         <div className="space-y-6">
-          <div className="hc-hero-gradient rounded-2xl p-7 sm:p-9 text-white flex flex-col md:flex-row md:items-center justify-between gap-6">
-            <div>
-              <p className="text-xs font-semibold uppercase tracking-wider text-indigo-200">
-                Welcome back, {me.fullName}
-              </p>
-              <h2 className="mt-2 font-display text-2xl sm:text-3xl font-extrabold">
-                Hack Today. Innovate Tomorrow.
-              </h2>
-              <p className="mt-2 text-sm text-indigo-100 max-w-xl">
-                Discover technology events, showcase your skills, and connect with innovators.
-              </p>
-            </div>
-            <button type="button" onClick={() => setTab('events')} className="hc-btn-primary shrink-0 px-5 py-3">
-              Explore Events <ArrowRight className="h-4 w-4" />
-            </button>
-          </div>
+          <SignatureHeroPanel
+            eyebrow="Student Workspace"
+            heading={
+              <>
+                Welcome back, <span className="rmd-text-gold">{me.fullName}.</span>
+              </>
+            }
+            description="Discover technology events, showcase your skills, and connect with innovators."
+            artworkSrc="/assets/metallic/student-rings.jpg"
+            artworkAlt=""
+            actions={
+              <button type="button" onClick={() => setTab('events')} className="hc-btn-primary px-5 py-2.5 text-sm">
+                Explore Events <ArrowRight className="h-4 w-4" />
+              </button>
+            }
+          />
 
-          <div className="grid gap-4 grid-cols-2 lg:grid-cols-4">
-            <button type="button" onClick={() => setTab('events')} className="text-left cursor-pointer rounded-2xl focus-visible:outline-2 focus-visible:outline-[#7047F5]">
-              <StatCard label="Available Events" value={(events ?? []).length} icon={Compass} accent="indigo" />
-            </button>
-            <button type="button" onClick={() => setTab('registrations')} className="text-left cursor-pointer rounded-2xl focus-visible:outline-2 focus-visible:outline-[#7047F5]">
-              <StatCard label="Registered Events" value={(registrations ?? []).length} icon={FileText} accent="violet" />
-            </button>
-            <button type="button" onClick={() => setTab('payments')} className="text-left cursor-pointer rounded-2xl focus-visible:outline-2 focus-visible:outline-[#7047F5]">
-              <StatCard label="Pending Payments" value={pendingPaymentCount} icon={CreditCard} accent="amber" />
-            </button>
-            <button type="button" onClick={() => setTab('payments')} className="text-left cursor-pointer rounded-2xl focus-visible:outline-2 focus-visible:outline-[#7047F5]">
-              <StatCard label="Verified Payments" value={verifiedPaymentCount} icon={CheckCircle2} accent="emerald" />
-            </button>
-            <button type="button" onClick={() => { setTicketSubTab('tickets'); setTab('tickets'); }} className="text-left cursor-pointer rounded-2xl focus-visible:outline-2 focus-visible:outline-[#7047F5]">
-              <StatCard label="Available Tickets" value={issuedTickets.length} icon={Ticket} accent="emerald" />
-            </button>
-            <button type="button" onClick={() => { setTicketSubTab('attendance'); setTab('tickets'); }} className="text-left cursor-pointer rounded-2xl focus-visible:outline-2 focus-visible:outline-[#7047F5]">
-              <StatCard label="Check-ins Recorded" value={(attendanceHistory ?? []).length} icon={ClipboardCheck} accent="blue" />
-            </button>
-            <button type="button" onClick={() => setTab('events')} className="text-left cursor-pointer rounded-2xl focus-visible:outline-2 focus-visible:outline-[#7047F5]">
-              <StatCard label="Upcoming Events" value={(events ?? []).filter((e) => e.endAt >= Date.now()).length} icon={Clock} accent="violet" />
-            </button>
-            <button type="button" onClick={() => setTab('notifications')} className="text-left cursor-pointer rounded-2xl focus-visible:outline-2 focus-visible:outline-[#7047F5]">
-              <StatCard label="Unread Notifications" value={unreadCount} icon={Bell} accent="blue" />
-            </button>
-          </div>
+          <UnifiedMetricsStrip
+            title="Your Activity Overview"
+            columns={4}
+            items={[
+              { label: 'Available Events', value: (events ?? []).length, icon: Compass, tone: 'silver', onClick: () => setTab('events') },
+              { label: 'Registered Events', value: (registrations ?? []).length, icon: FileText, tone: 'gold', onClick: () => setTab('registrations') },
+              { label: 'Pending Payments', value: pendingPaymentCount, icon: CreditCard, tone: 'warning', onClick: () => setTab('payments') },
+              { label: 'Verified Payments', value: verifiedPaymentCount, icon: CheckCircle2, tone: 'success', onClick: () => setTab('payments') },
+              { label: 'Available Tickets', value: issuedTickets.length, icon: Ticket, tone: 'gold', onClick: () => { setTicketSubTab('tickets'); setTab('tickets'); } },
+              { label: 'Check-ins Recorded', value: (attendanceHistory ?? []).length, icon: ClipboardCheck, tone: 'success', onClick: () => { setTicketSubTab('attendance'); setTab('tickets'); } },
+              { label: 'Upcoming Events', value: (events ?? []).filter((e) => e.endAt >= Date.now()).length, icon: Clock, tone: 'silver', onClick: () => setTab('events') },
+              { label: 'Unread Notifications', value: unreadCount, icon: Bell, tone: 'gold', onClick: () => setTab('notifications') },
+            ]}
+          />
 
           <div className="grid gap-4 lg:grid-cols-2">
             <div className="hc-card p-5">
@@ -399,7 +490,7 @@ export const StudentDashboard: React.FC = () => {
             </div>
             <div className="hc-card p-5">
               <h3 className="font-display text-base font-bold text-[#171936]">Participation Progress</h3>
-              <p className="mt-1 text-xs text-[#747895]">Derived strictly from your Convex records.</p>
+              <p className="mt-1 text-xs text-[#747895]">Derived from your account records.</p>
               <div className="mt-4 space-y-2 text-xs">
                 <div className="flex justify-between">
                   <span className="text-[#747895]">Issued Tickets / Registrations</span>
@@ -690,9 +781,10 @@ export const StudentDashboard: React.FC = () => {
       {tab === 'tickets' && (
         <div className="space-y-5">
           <Tabs
+            badgeVariant="royal-gold"
             items={[
-              { id: 'tickets', label: 'My Digital Tickets', count: (tickets ?? []).length },
-              { id: 'attendance', label: 'Attendance History', count: (attendanceHistory ?? []).length },
+              { id: 'tickets', label: 'My Digital Tickets', badge: unreadDigitalTickets },
+              { id: 'attendance', label: 'Attendance History', badge: unreadAttendance },
             ]}
             activeId={ticketSubTab}
             onChange={(id) => setTicketSubTab(id as any)}
@@ -753,7 +845,23 @@ export const StudentDashboard: React.FC = () => {
                         <p><strong>Student Name:</strong> {t.studentName}</p>
                         <p><strong>Student ID:</strong> <span className="font-mono">@{t.studentId || me.username}</span></p>
                         <p><strong>Registration ID:</strong> <span className="font-mono">{t.registrationCode || '—'}</span></p>
-                        <p><strong>Event Date:</strong> {formatDateOnlyDDMMYYYY(t.eventStartDate || timestampToIstDateOnly(t.eventStartAt))}{t.eventEndDate && t.eventEndDate !== t.eventStartDate ? ` – ${formatDateOnlyDDMMYYYY(t.eventEndDate)}` : ''}</p>
+                        {t.primarySessionTitle && (
+                          <p><strong>Session:</strong> {t.primarySessionTitle}</p>
+                        )}
+                        <p><strong>Program Date:</strong> {formatDateOnlyDDMMYYYY(t.programDate || t.eventStartDate || timestampToIstDateOnly(t.eventStartAt))}{!t.programDate && t.eventEndDate && t.eventEndDate !== t.eventStartDate ? ` – ${formatDateOnlyDDMMYYYY(t.eventEndDate)}` : ''}</p>
+                        <p>
+                          <strong>Program Time:</strong>{' '}
+                          {t.programStartTime
+                            ? `${formatTime12hIst(t.programStartTime)}${t.programEndTime ? ` – ${formatTime12hIst(t.programEndTime)}` : ''}`
+                            : 'Pending Program Schedule'}
+                        </p>
+                        <p>
+                          <strong>Check-In Opens:</strong>{' '}
+                          {t.checkInOpenAt ? formatTimestampIst(t.checkInOpenAt) : 'Pending Program Schedule'}
+                        </p>
+                        {t.checkInCloseAt && (
+                          <p><strong>Check-In Closes:</strong> {formatTimestampIst(t.checkInCloseAt)}</p>
+                        )}
                         <p><strong>Venue:</strong> {t.eventVenue}</p>
                         <p><strong>Entry Fee:</strong> {!t.entryFeeInr ? 'Free' : formatCurrencyINR(t.entryFeeInr)}</p>
                         <p><strong>Payment Status:</strong> <StatusBadge status={t.paymentStatus} /></p>
@@ -825,8 +933,11 @@ export const StudentDashboard: React.FC = () => {
 
       {tab === 'notifications' && (
         <div className="space-y-4">
-          <div className="flex items-center justify-between">
-            <p className="text-xs text-[#747895]">{unreadCount} unread notification(s)</p>
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h2 className="font-display text-xl font-bold text-[#171936]">Notifications</h2>
+              <p className="text-xs text-[#747895]">{unreadCount} unread notification(s)</p>
+            </div>
             {unreadCount > 0 && (
               <button
                 type="button"
@@ -845,10 +956,17 @@ export const StudentDashboard: React.FC = () => {
           ) : (
             (notifications ?? []).map((n) => (
               <div key={n._id} className={`hc-card p-4 flex items-start justify-between gap-4 ${n.read ? 'opacity-75' : 'border-l-4 border-l-[#7047F5]'}`}>
-                <div>
-                  <p className="font-semibold text-sm text-[#171936]">{n.title}</p>
-                  <p className="text-xs text-[#747895] mt-1">{n.message}</p>
-                  <p className="text-[11px] text-[#9CA0B8] mt-1.5">{formatDateTime(n.createdAt)}</p>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <p className="font-semibold text-sm text-[#171936]">{n.title}</p>
+                    {!n.read && (
+                      <span className="h-2 w-2 rounded-full bg-[#EF4444] shrink-0" aria-label="Unread" />
+                    )}
+                  </div>
+                  <p className="text-xs text-[#747895] mt-1 whitespace-pre-line">{n.message}</p>
+                  <p className="text-[11px] text-[#9CA0B8] mt-1.5">
+                    {n.category === 'announcement' ? 'Administrator' : 'HUVVAN CONNECT'} • {formatDateTime(n.createdAt)}
+                  </p>
                 </div>
                 {!n.read && (
                   <button type="button" onClick={() => markRead({ sessionToken, notificationId: n._id })} className="hc-btn-secondary text-xs py-1 px-2.5 min-h-[2rem] shrink-0">
@@ -863,7 +981,7 @@ export const StudentDashboard: React.FC = () => {
 
       {tab === 'profile' && (
         <div className="space-y-6">
-          <ClerkEmailLinkCard sessionToken={sessionToken} />
+          <StudentSecurityCard sessionToken={sessionToken} me={me} />
           <ProfileEditor
             me={me}
             onSave={(data) => updateProfile({ sessionToken, ...data })}
@@ -873,119 +991,32 @@ export const StudentDashboard: React.FC = () => {
         </div>
       )}
 
-      {/* Event Details & Dynamic Registration Dialog */}
-      <Dialog
-        open={Boolean(selectedEvent)}
-        onClose={() => { setSelectedEvent(null); setAnswers({}); }}
-        title={selectedEvent?.title ?? ''}
-        subtitle={selectedEvent ? `${selectedEvent.eventCode} • ${selectedEvent.feeInr === 0 ? 'Free' : formatCurrencyINR(selectedEvent.feeInr)}` : ''}
-      >
-        {selectedEvent && (() => {
-          const already = registeredEventIds.has(selectedEvent._id);
-          const full = selectedEvent.registeredCount >= selectedEvent.capacity;
-          const canRegister = !already && !full && selectedEvent.status === 'published' && Date.now() <= selectedEvent.registrationCloseAt && Date.now() >= selectedEvent.registrationOpenAt;
-
-          return (
-            <form onSubmit={handleRegister} className="space-y-4">
-              {(selectedEvent.resolvedBannerUrl || selectedEvent.bannerUrl) && (
-                <div className="aspect-video w-full overflow-hidden rounded-xl border border-[#E8E8F5] bg-[#17145C]/5">
-                  <img
-                    src={selectedEvent.resolvedBannerUrl ?? selectedEvent.bannerUrl}
-                    alt={selectedEvent.title}
-                    className="h-full w-full object-contain"
-                  />
-                </div>
-              )}
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <StatusBadge status={selectedEvent.status} label={selectedEvent.category} tone="violet" />
-                <span className="inline-flex items-center gap-1 rounded-full bg-[#F7F7FF] border border-[#E8E8F5] px-2.5 py-0.5 text-[#747895]">
-                  <Clock className="h-3 w-3 text-[#7047F5]" /> {deadlineLabel(selectedEvent.registrationCloseAt)}
-                </span>
-              </div>
-              <p className="text-sm text-[#747895]">{selectedEvent.description}</p>
-              <div className="rounded-xl bg-[#F7F7FF] border border-[#E8E8F5] p-3.5 text-xs space-y-1.5">
-                <p><strong>Event Dates:</strong> {formatDateOnlyDDMMYYYY(selectedEvent.startDate || timestampToIstDateOnly(selectedEvent.startAt))}{(selectedEvent.endDate && selectedEvent.endDate !== selectedEvent.startDate) ? ` – ${formatDateOnlyDDMMYYYY(selectedEvent.endDate)}` : ''}</p>
-                <p><strong>Registration Dates:</strong> {formatDateOnlyDDMMYYYY(selectedEvent.registrationOpenDate || timestampToIstDateOnly(selectedEvent.registrationOpenAt))} – {formatDateOnlyDDMMYYYY(selectedEvent.registrationCloseDate || timestampToIstDateOnly(selectedEvent.registrationCloseAt))}</p>
-                <p><strong>Venue / Mode:</strong> {selectedEvent.venue} ({selectedEvent.mode.replace('_', ' ')})</p>
-                <p><strong>Available Seats:</strong> {Math.max(0, selectedEvent.capacity - selectedEvent.registeredCount)} / {selectedEvent.capacity}</p>
-                <p><strong>Eligibility:</strong> {selectedEvent.eligibility}</p>
-                <p><strong>Rules:</strong> {selectedEvent.rules}</p>
-                {selectedEvent.prizes && <p><strong>Prizes:</strong> {selectedEvent.prizes}</p>}
-                <p><strong>Certificate:</strong> {selectedEvent.certificateAvailable ? 'Available upon completion' : 'Not configured'}</p>
-              </div>
-
-              {already ? (
-                <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-xs font-semibold text-emerald-800 flex items-center gap-2">
-                  <CheckCircle2 className="h-4 w-4" /> You are already registered for this event. Check My Registrations for status.
-                </div>
-              ) : canRegister ? (
-                <>
-                  {(eventWithForm?.form?.fields ?? []).map((field: any) => (
-                    <div key={field.id}>
-                      <label className="hc-label">{field.label}{field.required && <span className="text-red-500"> *</span>}</label>
-                      {field.type === 'dropdown' ? (
-                        <select
-                          required={field.required}
-                          className="hc-input"
-                          value={answers[field.id] ?? ''}
-                          onChange={(e) => setAnswers({ ...answers, [field.id]: e.target.value })}
-                        >
-                          <option value="">Select…</option>
-                          {(field.options ?? []).map((opt: string) => <option key={opt} value={opt}>{opt}</option>)}
-                        </select>
-                      ) : field.type === 'radio' ? (
-                        <div className="flex flex-wrap gap-3 pt-1">
-                          {(field.options ?? []).map((opt: string) => (
-                            <label key={opt} className="inline-flex items-center gap-1.5 text-xs text-[#171936] cursor-pointer">
-                              <input
-                                type="radio"
-                                name={field.id}
-                                required={field.required}
-                                value={opt}
-                                checked={answers[field.id] === opt}
-                                onChange={() => setAnswers({ ...answers, [field.id]: opt })}
-                              />
-                              {opt}
-                            </label>
-                          ))}
-                        </div>
-                      ) : field.type === 'checkbox' ? (
-                        <label className="inline-flex items-center gap-2 text-xs text-[#171936] cursor-pointer pt-1">
-                          <input
-                            type="checkbox"
-                            required={field.required}
-                            checked={Boolean(answers[field.id])}
-                            onChange={(e) => setAnswers({ ...answers, [field.id]: e.target.checked })}
-                          />
-                          <span>{field.placeholder || 'Yes, I confirm'}</span>
-                        </label>
-                      ) : (
-                        <input
-                          required={field.required}
-                          className="hc-input"
-                          placeholder={field.placeholder ?? ''}
-                          value={answers[field.id] ?? ''}
-                          onChange={(e) => setAnswers({ ...answers, [field.id]: e.target.value })}
-                        />
-                      )}
-                    </div>
-                  ))}
-                  <div className="flex justify-end gap-2 pt-2">
-                    <button type="button" onClick={() => setSelectedEvent(null)} className="hc-btn-secondary">Cancel</button>
-                    <button type="submit" disabled={regSubmitting} className="hc-btn-primary">
-                      {regSubmitting ? 'Submitting…' : 'Confirm Registration'}
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs font-semibold text-amber-900">
-                  Registration is currently unavailable ({full ? 'Event Full' : 'Closed / Not Open'}).
-                </div>
-              )}
-            </form>
-          );
-        })()}
-      </Dialog>
+      {/* Three-Step Event Registration Dialog */}
+      <ThreeStepRegistrationDialog
+        event={selectedEvent}
+        me={me}
+        sessionToken={sessionToken}
+        existingRegistration={
+          selectedEvent
+            ? (registrations ?? []).find(
+                (r) => r.eventId === selectedEvent._id && r.status !== 'cancelled'
+              )
+            : undefined
+        }
+        existingTicket={
+          selectedEvent
+            ? (tickets ?? []).find(
+                (t) => t.eventId === selectedEvent._id && t.status === 'issued'
+              )
+            : undefined
+        }
+        onClose={() => {
+          setSelectedEvent(null);
+          setAnswers({});
+        }}
+        onNotify={setToast}
+        onOpenMyTickets={() => setTab('tickets')}
+      />
 
       {/* Registration Details Dialog */}
       <Dialog open={Boolean(viewReg)} onClose={() => setViewReg(null)} title={viewReg?.registrationCode ?? ''} subtitle={viewReg?.event?.title ?? ''}>
@@ -1085,17 +1116,6 @@ const ProfileEditor: React.FC<{
 
   return (
     <div className="space-y-5 max-w-2xl">
-      <div className="hc-card p-5 flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <p className="font-display font-bold text-[#171936]">{me.fullName}</p>
-          <p className="text-xs text-[#747895]">@{me.username} • {me.email}</p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <StatusBadge status={me.emailVerified ? 'verified' : 'pending'} label={me.emailVerified ? 'Email Verified' : 'Email Pending'} />
-          <StatusBadge status={me.phoneVerified ? 'verified' : 'pending'} label={me.phoneVerified ? 'Mobile Verified' : 'Mobile Pending'} />
-        </div>
-      </div>
-
       <form
         onSubmit={async (e) => {
           e.preventDefault();
@@ -1144,7 +1164,7 @@ const ProfileEditor: React.FC<{
           <button type="submit" disabled={saving} className="hc-btn-primary">
             {saving ? 'Saving…' : 'Save Changes'}
           </button>
-          <a href="/login.html?mode=reset" className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#7047F5] hover:underline">
+          <a href="/student/login/" className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#7047F5] hover:underline">
             <KeyRound className="h-3.5 w-3.5" /> Reset Password
           </a>
         </div>

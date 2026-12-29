@@ -33,8 +33,8 @@ export const PermissionDeniedState: React.FC<{
   linkLabel?: string;
 }> = ({
   message = 'Your account does not have permission to view this page.',
-  href = '/login.html',
-  linkLabel = 'Return to Login',
+  href = '/',
+  linkLabel = 'Return to Home',
 }) => (
   <div className="min-h-screen bg-[#F7F7FF] flex items-center justify-center p-6">
     <div className="hc-card p-8 max-w-md w-full text-center">
@@ -51,7 +51,7 @@ export const PermissionDeniedState: React.FC<{
 );
 
 export const OfflineState: React.FC<{ message?: string }> = ({
-  message = 'Unable to reach the Convex backend. Check your connection and VITE_CONVEX_URL configuration.',
+  message = 'Service temporarily unavailable. Please check your internet connection and try again.',
 }) => (
   <div className="hc-card border-amber-200 bg-amber-50/80 p-5 flex items-start gap-3" role="status">
     <WifiOff className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />

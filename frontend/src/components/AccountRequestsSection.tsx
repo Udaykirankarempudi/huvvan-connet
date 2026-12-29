@@ -16,7 +16,7 @@ export const AccountRequestsSection: React.FC<AccountRequestsSectionProps> = ({
   sessionToken,
   onNotify,
 }) => {
-  const [roleFilter, setRoleFilter] = useState('all');
+  const [roleFilter, setRoleFilter] = useState('host');
   const [statusFilter, setStatusFilter] = useState('all');
   const [search, setSearch] = useState('');
   const [dialog, setDialog] = useState<{
@@ -62,7 +62,7 @@ export const AccountRequestsSection: React.FC<AccountRequestsSectionProps> = ({
     setInviteBusy(true);
     try {
       const res = await inviteHost({ sessionToken, fullName, email });
-      const url = `${window.location.origin}/login.html?invite=${encodeURIComponent(res.inviteToken)}`;
+      const url = `${window.location.origin}/host/login/?invite=${encodeURIComponent(res.inviteToken)}`;
       setLastInviteLink({ email: res.email, url, expiresAt: res.expiresAt });
       setInviteName('');
       setInviteEmail('');
@@ -92,10 +92,10 @@ export const AccountRequestsSection: React.FC<AccountRequestsSectionProps> = ({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h3 className="font-display text-base font-bold text-[#171936] flex items-center gap-2">
-            <ShieldAlert className="h-4.5 w-4.5 text-[#7047F5]" /> Account Requests &amp; Access Control
+            <ShieldAlert className="h-4.5 w-4.5 text-[#7047F5]" /> Host Approval Requests &amp; Access Control
           </h3>
           <p className="text-xs text-[#747895] mt-0.5">
-            Approve, reject, enable, disable, or reset passwords for Student, Host, and additional Admin accounts.
+            Authorized Host accounts are provisioned and managed by an Administrator. Student accounts activate automatically after signup.
           </p>
         </div>
       </div>
@@ -136,7 +136,7 @@ export const AccountRequestsSection: React.FC<AccountRequestsSectionProps> = ({
         <table className="hc-table">
           <thead>
             <tr>
-              <th>Name</th>
+              <th>Full Name &amp; Verified Email</th>
               <th>Account ID</th>
               <th>Role</th>
               <th>Signup Date</th>
@@ -160,7 +160,10 @@ export const AccountRequestsSection: React.FC<AccountRequestsSectionProps> = ({
             ) : (
               requests.map((u) => (
                 <tr key={u._id}>
-                  <td className="font-semibold text-xs text-[#171936]">{u.fullName}</td>
+                  <td>
+                    <p className="font-semibold text-xs text-[#171936]">{u.fullName}</p>
+                    <p className="text-[11px] text-[#747895]">{u.email}</p>
+                  </td>
                   <td className="font-mono text-xs">{u.internalId}</td>
                   <td>
                     <StatusBadge status={u.role} />

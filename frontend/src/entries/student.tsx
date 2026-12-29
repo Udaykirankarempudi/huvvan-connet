@@ -7,7 +7,7 @@ import { StudentDashboard } from '../pages/StudentDashboard';
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <ConvexGate>
+    <ConvexGate requireClerk={false}>
       <ProtectedWorkspaceGuard requiredRole="student">
         <StudentDashboard />
       </ProtectedWorkspaceGuard>

@@ -6,6 +6,9 @@ export default defineSchema({
   users: defineTable({
     email: v.string(),
     username: v.string(),
+    studentId: v.optional(v.string()), // permanent public Student ID e.g. HC-STU-2026-1001
+    loginNameKey: v.optional(v.string()), // normalized unique lowercase login name for indexed lookup
+    profilePhotoStorageId: v.optional(v.id('_storage')),
     passwordHash: v.string(),
     passwordSalt: v.string(),
     passwordAlgo: v.optional(v.string()), // e.g. 'pbkdf2-sha256:v1' | 'scrypt:v2'
@@ -33,6 +36,7 @@ export default defineSchema({
     mfaEnabled: v.boolean(),
     mfaSecret: v.optional(v.string()),
     mfaRecoveryCodeHashes: v.optional(v.array(v.string())),
+    passwordRecoveryCodeHashes: v.optional(v.array(v.string())),
     mfaEnrolledAt: v.optional(v.number()),
     mfaFailedAttempts: v.optional(v.number()),
     mfaLockedUntil: v.optional(v.number()),
@@ -49,7 +53,41 @@ export default defineSchema({
     .index('by_role', ['role'])
     .index('by_status', ['status'])
     .index('by_google_sub', ['googleSub'])
-    .index('by_clerk_user_id', ['clerkUserId']),
+    .index('by_clerk_user_id', ['clerkUserId'])
+    .index('by_student_id', ['studentId'])
+    .index('by_role_login_key', ['role', 'loginNameKey'])
+    .index('by_role_status', ['role', 'status'])
+    .index('by_role_created_at', ['role', 'createdAt'])
+    .searchIndex('search_students', {
+      searchField: 'fullName',
+      filterFields: ['role', 'status', 'institution', 'department', 'academicYear'],
+    }),
+
+  authRateLimits: defineTable({
+    key: v.string(),
+    count: v.number(),
+    windowStart: v.number(),
+    blockedUntil: v.optional(v.number()),
+    updatedAt: v.number(),
+  }).index('by_key', ['key']),
+
+  studentStatsBuckets: defineTable({
+    kind: v.union(
+      v.literal('global'),
+      v.literal('institution'),
+      v.literal('department'),
+      v.literal('daily_signup')
+    ),
+    bucketKey: v.string(),
+    displayLabel: v.string(),
+    total: v.number(),
+    active: v.number(),
+    suspended: v.number(),
+    pending: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_kind_key', ['kind', 'bucketKey'])
+    .index('by_kind_active', ['kind', 'active']),
 
   hostInvitations: defineTable({
     email: v.string(),
@@ -196,6 +234,9 @@ export default defineSchema({
     checkInCloseAt: v.optional(v.number()),
     legacyCheckInOpenAt: v.optional(v.number()),
     legacyCheckInCloseAt: v.optional(v.number()),
+    scheduleVersion: v.optional(v.number()),
+    scheduleUpdatedBy: v.optional(v.id('users')),
+    scheduleUpdatedAt: v.optional(v.number()),
     feeInr: v.number(),
     capacity: v.number(),
     registeredCount: v.number(),
@@ -234,10 +275,48 @@ export default defineSchema({
     endAt: v.optional(v.number()),
     status: v.union(v.literal('active'), v.literal('cancelled')),
     deletedAt: v.optional(v.number()),
+    scheduleVersion: v.optional(v.number()),
+    updatedBy: v.optional(v.id('users')),
     createdBy: v.id('users'),
     createdAt: v.number(),
     updatedAt: v.number(),
   }).index('by_event', ['eventId']),
+
+  eventScheduleHistory: defineTable({
+    eventId: v.id('events'),
+    programId: v.optional(v.id('eventPrograms')),
+    scheduleVersion: v.number(),
+    action: v.union(v.literal('added'), v.literal('updated'), v.literal('removed')),
+    sessionTitle: v.string(),
+    previousDate: v.optional(v.string()),
+    previousStartTime: v.optional(v.string()),
+    previousEndTime: v.optional(v.string()),
+    newDate: v.optional(v.string()),
+    newStartTime: v.optional(v.string()),
+    newEndTime: v.optional(v.string()),
+    previousCheckInOpenAt: v.optional(v.number()),
+    newCheckInOpenAt: v.optional(v.number()),
+    updatedBy: v.id('users'),
+    updatedAt: v.number(),
+  }).index('by_event', ['eventId']),
+
+  eventReminders: defineTable({
+    eventId: v.id('events'),
+    scheduleVersion: v.number(),
+    intervalMinutes: v.number(), // 1440 (24h), 60 (1h), 15 (15m)
+    triggerAt: v.number(),
+    scheduledFunctionId: v.optional(v.id('_scheduled_functions')),
+    status: v.union(
+      v.literal('scheduled'),
+      v.literal('delivered'),
+      v.literal('cancelled'),
+      v.literal('invalidated')
+    ),
+    deliveredAt: v.optional(v.number()),
+    createdAt: v.number(),
+  })
+    .index('by_event', ['eventId'])
+    .index('by_event_status', ['eventId', 'status']),
 
   registrationForms: defineTable({
     eventId: v.id('events'),
@@ -425,9 +504,11 @@ export default defineSchema({
     message: v.string(),
     category: v.string(),
     read: v.boolean(),
+    dedupeKey: v.optional(v.string()),
     createdAt: v.number(),
   })
-    .index('by_user', ['userId']),
+    .index('by_user', ['userId'])
+    .index('by_user_dedupe', ['userId', 'dedupeKey']),
 
   announcements: defineTable({
     title: v.string(),

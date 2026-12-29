@@ -95,13 +95,16 @@ export const CheckboxField: React.FC<{
 };
 
 export const Tabs: React.FC<{
-  items: { id: string; label: string; count?: number }[];
+  items: { id: string; label: string; count?: number; badge?: number }[];
   activeId: string;
   onChange: (id: string) => void;
-}> = ({ items, activeId, onChange }) => (
+  badgeVariant?: 'default' | 'royal-gold';
+}> = ({ items, activeId, onChange, badgeVariant = 'default' }) => (
   <div className="flex flex-wrap gap-1.5 rounded-xl border border-[#E8E8F5] bg-white p-1" role="tablist">
     {items.map((item) => {
       const active = item.id === activeId;
+      const showUnreadBadge = typeof item.badge === 'number' && item.badge > 0;
+      const unreadLabel = showUnreadBadge ? (item.badge! > 99 ? '99+' : String(item.badge)) : '';
       return (
         <button
           key={item.id}
@@ -113,11 +116,27 @@ export const Tabs: React.FC<{
             active ? 'bg-[#17145C] text-white' : 'text-[#747895] hover:bg-[#F7F7FF] hover:text-[#171936]'
           }`}
         >
-          {item.label}
-          {typeof item.count === 'number' && (
-            <span className={`rounded-full px-1.5 py-0.5 text-[10px] ${active ? 'bg-white/20 text-white' : 'bg-[#EDE8FF] text-[#7047F5]'}`}>
-              {item.count}
+          <span>{item.label}</span>
+          {showUnreadBadge ? (
+            <span
+              data-testid={`tab-unread-badge-${item.id}`}
+              aria-label={`${unreadLabel} unread`}
+              className={
+                badgeVariant === 'royal-gold'
+                  ? 'inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[#D4AF37] px-1.5 text-[10px] font-bold leading-none text-[#080809] tabular-nums'
+                  : `inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1.5 text-[10px] font-bold leading-none tabular-nums ${
+                      active ? 'bg-white/20 text-white' : 'bg-[#EDE8FF] text-[#7047F5]'
+                    }`
+              }
+            >
+              {unreadLabel}
             </span>
+          ) : (
+            typeof item.count === 'number' && (
+              <span className={`rounded-full px-1.5 py-0.5 text-[10px] ${active ? 'bg-white/20 text-white' : 'bg-[#EDE8FF] text-[#7047F5]'}`}>
+                {item.count}
+              </span>
+            )
           )}
         </button>
       );

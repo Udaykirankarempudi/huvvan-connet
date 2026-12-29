@@ -120,14 +120,14 @@ export const signupWithNamePassword = mutation({
       passwordAlgo: algorithm,
       passwordVersion: version,
       role: args.role,
-      status: 'active',
-      approvalStatus: 'approved',
+      status: 'pending_verification',
+      approvalStatus: 'pending',
       authProvider: 'legacy',
       fullName: cleanName,
       emailVerified: true,
       phoneVerified: true,
       mfaEnabled: false,
-      permissions: ['student:self'],
+      permissions: [],
       failedLoginAttempts: 0,
       createdAt: now,
       updatedAt: now,
@@ -172,7 +172,7 @@ export const signupWithNamePassword = mutation({
     return {
       ok: true as const,
       internalCode,
-      message: 'Account created successfully! You can now log in.',
+      message: 'Your account request has been submitted and is pending Administrator approval.',
     };
   },
 });
@@ -211,7 +211,12 @@ export const loginWithNamePassword = mutation({
       throw new Error(`Too many failed login attempts. Try again in ${minsLeft} minute(s).`);
     }
 
-    const valid = await verifyPassword(args.password, user.passwordSalt, user.passwordHash);
+    const valid = await verifyPassword(
+      args.password,
+      user.passwordSalt,
+      user.passwordHash,
+      user.passwordAlgo
+    );
     if (!valid) {
       const nextAttempts = (user.failedLoginAttempts ?? 0) + 1;
       await ctx.db.patch(user._id, {
@@ -327,6 +332,9 @@ export const listAccountRequests = query({
       .map((u) => ({
         _id: u._id,
         fullName: u.fullName,
+        email: u.email,
+        emailVerified: u.emailVerified,
+        clerkLinked: Boolean(u.clerkUserId),
         internalId: u.username.toUpperCase(),
         role: u.role,
         status: u.status,
@@ -369,10 +377,20 @@ export const reviewAccountRequest = mutation({
     }
 
     if (
-      (args.decision === 'disabled' || args.decision === 'rejected') &&
-      target._id === admin._id
+      target._id === admin._id &&
+      (args.decision === 'approved' ||
+        args.decision === 'disabled' ||
+        args.decision === 'rejected')
     ) {
-      throw new Error('You cannot disable or reject your own active administrator account.');
+      throw new Error('Self-approval or self-disable is not permitted.');
+    }
+
+    if (
+      target.role === 'admin' &&
+      args.decision === 'approved' &&
+      admin.username !== 'huvvan@adminmain'
+    ) {
+      throw new Error('Only the primary Administrator (huvvan@adminmain) may approve Admin requests.');
     }
 
     if (

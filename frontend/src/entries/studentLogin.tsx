@@ -1,13 +1,13 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { ConvexGate } from '../ConvexGate';
-import { NamePasswordAuthPage } from '../components/NamePasswordAuthPage';
+import { StudentNamePasswordAuthPage } from '../components/StudentNamePasswordAuthPage';
 import '../index.css';
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <ConvexGate>
-      <NamePasswordAuthPage role="student" mode="login" />
+    <ConvexGate requireClerk={false}>
+      <StudentNamePasswordAuthPage mode="login" />
     </ConvexGate>
   </React.StrictMode>
 );

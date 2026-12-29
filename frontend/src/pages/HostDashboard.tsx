@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
+import { useClerk } from '@clerk/react';
 import {
   AlertTriangle,
   BarChart3,
@@ -21,12 +22,16 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { getSessionToken, setSessionToken } from '../lib/session';
-import { downloadCsv, formatDateTime } from '../lib/format';
+import { useUnreadSidebarBadges } from '../lib/useUnreadSidebarBadges';
+import { downloadCsv, formatDateOnlyDDMMYYYY, formatDateTime, formatTime12hIst, formatTimestampIst } from '../lib/format';
 import { AppShell } from '../components/AppShell';
-import { StatCard } from '../components/StatCard';
+import { SignatureHeroPanel } from '../components/dashboard/SignatureHeroPanel';
+import { UnifiedMetricsStrip } from '../components/dashboard/UnifiedMetricsStrip';
 import { StatusBadge } from '../components/StatusBadge';
 import { EmptyState } from '../components/EmptyState';
-import { QrScanner } from '../components/QrScanner';
+const QrScanner = React.lazy(() =>
+  import('../components/QrScanner').then((m) => ({ default: m.QrScanner }))
+);
 import { ClerkEmailLinkCard } from '../components/ClerkEmailLinkCard';
 import { SearchInput } from '../components/FormControls';
 import { LoadingSkeleton, PermissionDeniedState } from '../components/States';
@@ -58,13 +63,21 @@ function safeRedact(raw: string): string {
 }
 
 export const HostDashboard: React.FC = () => {
+  const { signOut } = useClerk();
   const sessionToken = getSessionToken() ?? '';
   const me = useQuery(api.auth.me, { sessionToken });
   const assignedEvents = useQuery(api.attendance.listHostAssignedEvents, sessionToken ? { sessionToken } : 'skip') as any[] | undefined;
+  const hostNotifications = useQuery(api.operations.listMyNotifications, sessionToken ? { sessionToken } : 'skip') as any[] | undefined;
   const logoutMutation = useMutation(api.auth.logout);
   const scanCheckIn = useMutation(api.attendance.scanAndCheckIn);
 
   const [tab, setTab] = useState('dashboard');
+  const hostBadges = useUnreadSidebarBadges(
+    sessionToken,
+    hostNotifications,
+    tab,
+    Boolean(me && (me.role === 'host' || me.role === 'admin'))
+  );
   const [selectedEventId, setSelectedEventId] = useState<string>('');
   const [manualCode, setManualCode] = useState('');
   const [searchParticipant, setSearchParticipant] = useState('');
@@ -109,9 +122,18 @@ export const HostDashboard: React.FC = () => {
   }
 
   const handleLogout = async () => {
-    await logoutMutation({ sessionToken });
+    try {
+      if (sessionToken) await logoutMutation({ sessionToken });
+    } catch {
+      // Proceed with local cleanup even if backend revocation fails
+    }
     setSessionToken(null);
-    window.location.href = '/login.html';
+    try {
+      await signOut();
+    } catch {
+      // Proceed to login screen if identity sign-out throws
+    }
+    window.location.href = '/host/login/';
   };
 
   const triggerFeedback = (success: boolean) => {
@@ -138,19 +160,19 @@ export const HostDashboard: React.FC = () => {
     if (!isOnline) {
       setScanResult({
         result: 'INVALID_TICKET',
-        message: 'Network offline. Offline admission is disabled — reconnect to verify with Convex.',
+        message: 'Network offline. Offline admission is disabled — reconnect to verify tickets.',
       });
       triggerFeedback(false);
       return;
     }
     setProcessing(true);
     try {
-      const res = await scanCheckIn({
+      const res = (await scanCheckIn({
         sessionToken,
         eventId: activeEvent._id,
         qrOrTicketCode: code,
         method,
-      });
+      })) as any;
       setScanResult(res);
       triggerFeedback(res.result === 'VALID_TICKET');
       setScanLog((prev) => [
@@ -186,12 +208,17 @@ export const HostDashboard: React.FC = () => {
       : activeEvent.checkInStatus === 'pending_schedule'
       ? 'Check-in unavailable — Pending Program Schedule'
       : activeEvent.checkInStatus === 'not_open'
-      ? `Check-in has not opened yet. Opens ${formatDateTime(activeEvent.checkInOpenAt)}`
+      ? activeEvent.checkInOpenAt
+        ? `Check-in has not opened yet. Opens ${formatDateTime(activeEvent.checkInOpenAt)}`
+        : 'Check-in has not opened yet.'
       : activeEvent.checkInStatus === 'closed'
-      ? `Check-in is closed. The program started at ${formatDateTime(activeEvent.checkInCloseAt)}`
-      : `Check-in Open (until ${formatDateTime(activeEvent.checkInCloseAt)})`
+      ? activeEvent.checkInCloseAt
+        ? `Check-in is closed. The program started at ${formatDateTime(activeEvent.checkInCloseAt)}`
+        : 'Check-in is closed. The program has started.'
+      : activeEvent.checkInStatus === 'open'
+      ? `Check-in Open (until ${formatDateTime(activeEvent.checkInCloseAt)})`
+      : activeEvent.checkInMessage || 'Check-in status unavailable'
     : '';
-  const checkInBlocked = Boolean(activeEvent && activeEvent.checkInStatus !== 'open');
 
   const filteredParticipants = (participants ?? []).filter((p) => {
     if (attendanceFilter === 'checked_in' && !p.checkedInAt) return false;
@@ -223,8 +250,8 @@ export const HostDashboard: React.FC = () => {
       }
       navItems={[
         { id: 'dashboard', label: 'Host Dashboard', icon: LayoutDashboard },
-        { id: 'events', label: 'Assigned Events', icon: Calendar, badge: (assignedEvents ?? []).length },
-        { id: 'attendance', label: 'Attendance', icon: ClipboardCheck },
+        { id: 'events', label: 'Assigned Events', icon: Calendar, badge: hostBadges.events },
+        { id: 'attendance', label: 'Attendance', icon: ClipboardCheck, badge: hostBadges.attendance },
         { id: 'reports', label: 'Reports', icon: BarChart3 },
         { id: 'settings', label: 'Settings', icon: Settings },
       ]}
@@ -256,7 +283,7 @@ export const HostDashboard: React.FC = () => {
                 Enable vibration feedback (mobile devices)
               </label>
             </div>
-            <a href="/login.html?mode=reset" className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#7047F5] hover:underline">
+            <a href="/host/login/" className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#7047F5] hover:underline">
               <KeyRound className="h-3.5 w-3.5" /> Password Recovery
             </a>
           </div>
@@ -281,6 +308,13 @@ export const HostDashboard: React.FC = () => {
               <div className="min-w-0">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-[#747895]">Active Assigned Event</p>
                 <p className="font-display text-lg font-bold text-[#171936] truncate">{activeEvent.title}</p>
+                {activeEvent.programStartTime && (
+                  <p className="text-xs text-[#747895] mt-0.5">
+                    {activeEvent.programDate ? `${formatDateOnlyDDMMYYYY(activeEvent.programDate)} • ` : ''}
+                    {formatTime12hIst(activeEvent.programStartTime)}
+                    {activeEvent.programEndTime ? ` – ${formatTime12hIst(activeEvent.programEndTime)}` : ''}
+                  </p>
+                )}
                 <p
                   className={`text-xs font-medium mt-0.5 ${
                     activeEvent.checkInStatus === 'open'
@@ -308,12 +342,33 @@ export const HostDashboard: React.FC = () => {
 
           {tab === 'dashboard' && (
             <>
-              <div className="grid gap-4 grid-cols-2 lg:grid-cols-4">
-                <StatCard label="Eligible Tickets" value={activeEvent.eligibleCount} icon={Users} accent="indigo" />
-                <StatCard label="Checked In" value={activeEvent.checkedInCount} icon={CheckCircle2} accent="emerald" />
-                <StatCard label="Remaining" value={activeEvent.remainingCount} icon={QrCode} accent="amber" />
-                <StatCard label="Attendance %" value={`${activeEvent.attendancePct}%`} icon={BarChart3} accent="violet" />
-              </div>
+              <SignatureHeroPanel
+                eyebrow="Event Operations"
+                heading={
+                  <>
+                    Live Check-In <span className="rmd-text-gold">Console.</span>
+                  </>
+                }
+                description={`${activeEvent.title} — validate tickets, track live attendance, and coordinate event entry seamlessly.`}
+                artworkSrc="/assets/metallic/host-nodes.jpg"
+                artworkAlt=""
+                actions={
+                  <button type="button" onClick={() => setTab('attendance')} className="hc-btn-secondary px-4 py-2.5 text-xs">
+                    <BarChart3 className="h-4 w-4" /> View Attendance Log
+                  </button>
+                }
+              />
+
+              <UnifiedMetricsStrip
+                title="Assigned Event Statistics"
+                columns={4}
+                items={[
+                  { label: 'Eligible Tickets', value: activeEvent.eligibleCount, icon: Users, tone: 'silver' },
+                  { label: 'Checked In', value: activeEvent.checkedInCount, icon: CheckCircle2, tone: 'success' },
+                  { label: 'Remaining', value: activeEvent.remainingCount, icon: QrCode, tone: 'warning' },
+                  { label: 'Attendance %', value: `${activeEvent.attendancePct}%`, icon: BarChart3, tone: 'gold' },
+                ]}
+              />
 
               <div className="grid gap-6 lg:grid-cols-2">
                 <div className="hc-card p-5 sm:p-6">
@@ -328,14 +383,22 @@ export const HostDashboard: React.FC = () => {
                       {soundEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
                     </button>
                   </div>
-                  <p className="text-xs text-[#747895] mb-4">Opaque HMAC-SHA256 tokens are verified atomically by Convex.</p>
-                  <QrScanner onScan={(txt) => void executeCheckIn(txt, 'qr_scan')} disabled={!isOnline || checkInBlocked} processing={processing} />
+                  <p className="text-xs text-[#747895] mb-4">Scan the Student's digital ticket to verify entry and record attendance.</p>
+                  <React.Suspense
+                    fallback={
+                      <div className="rounded-xl border border-[#2B2D30] bg-[#101114] p-8 text-center text-xs text-[#9CA3AF]">
+                        Loading QR scanner…
+                      </div>
+                    }
+                  >
+                    <QrScanner onScan={(txt) => void executeCheckIn(txt, 'qr_scan')} disabled={!isOnline} processing={processing} />
+                  </React.Suspense>
                 </div>
 
                 <div className="space-y-5">
                   <div className="hc-card p-5 sm:p-6">
                     <h2 className="font-display text-lg font-bold text-[#171936] mb-1">Manual Ticket Lookup</h2>
-                    <p className="text-xs text-[#747895] mb-4">Fallback verification by Ticket ID (`HC-TKT-*`). Same backend eligibility rules apply.</p>
+                    <p className="text-xs text-[#747895] mb-4">Fallback verification by Ticket ID (e.g. HC-T2026-01 or legacy HC-TKT-*). Same eligibility rules apply.</p>
                     <form
                       onSubmit={(e) => {
                         e.preventDefault();
@@ -345,7 +408,7 @@ export const HostDashboard: React.FC = () => {
                     >
                       <input
                         className="hc-input font-mono uppercase min-h-[44px]"
-                        placeholder="Enter Ticket ID (e.g. HC-TKT-*)"
+                        placeholder="Enter Ticket ID (e.g. HC-T2026-01)"
                         value={manualCode}
                         onChange={(e) => setManualCode(e.target.value)}
                       />
@@ -361,13 +424,67 @@ export const HostDashboard: React.FC = () => {
                     return (
                       <div className={`rounded-2xl border-2 p-5 ${meta.bg}`} role={scanResult.result === 'VALID_TICKET' ? 'status' : 'alert'}>
                         <div className="flex items-start gap-3">
-                          <Icon className="h-6 w-6 shrink-0 mt-0.5" />
-                          <div className="space-y-1 text-sm">
+                          <Icon className="h-6 w-6 shrink-0 mt-0.5" aria-hidden="true" />
+                          <div className="space-y-1.5 text-sm flex-1 min-w-0">
                             <p className="font-display font-bold text-base">{meta.title}</p>
                             <p>{scanResult.message}</p>
-                            {scanResult.ticketCode && <p className="font-mono text-xs font-semibold">Ticket: {scanResult.ticketCode}</p>}
-                            {scanResult.studentName && <p className="text-xs">Participant: <strong>{scanResult.studentName}</strong></p>}
-                            {scanResult.checkedInAt && <p className="text-xs">Check-in Time: {formatDateTime(scanResult.checkedInAt)}</p>}
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 pt-1 text-xs">
+                              {scanResult.studentName && (
+                                <p>Student: <strong>{scanResult.studentName}</strong></p>
+                              )}
+                              {scanResult.studentId && (
+                                <p className="font-mono">Student ID: <strong>{scanResult.studentId}</strong></p>
+                              )}
+                              {scanResult.institution && (
+                                <p>College Name: <strong>{scanResult.institution}</strong></p>
+                              )}
+                              {scanResult.registrationCode && (
+                                <p className="font-mono">Registration ID: <strong>{scanResult.registrationCode}</strong></p>
+                              )}
+                              {scanResult.ticketCode && (
+                                <p className="font-mono">Ticket ID: <strong>{scanResult.ticketCode}</strong></p>
+                              )}
+                              {scanResult.eventTitle && (
+                                <p>Event Name: <strong>{scanResult.eventTitle}</strong></p>
+                              )}
+                              {scanResult.programStartTime && (
+                                <p>Program Start Time: <strong>{formatTime12hIst(scanResult.programStartTime)}</strong></p>
+                              )}
+                              {scanResult.programEndTime && (
+                                <p>Program End Time: <strong>{formatTime12hIst(scanResult.programEndTime)}</strong></p>
+                              )}
+                              {scanResult.checkInOpenAt && (
+                                <p>Check-In Opens: <strong>{formatTimestampIst(scanResult.checkInOpenAt)}</strong></p>
+                              )}
+                              {scanResult.checkInStatus && (
+                                <p>Check-In Status: <strong className="uppercase">{String(scanResult.checkInStatus).replace(/_/g, ' ')}</strong></p>
+                              )}
+                              {scanResult.paymentStatus && (
+                                <p>Payment Status: <strong className="uppercase">{String(scanResult.paymentStatus).replace(/_/g, ' ')}</strong></p>
+                              )}
+                              <p>
+                                Attendance Status:{' '}
+                                <strong>
+                                  {scanResult.result === 'VALID_TICKET'
+                                    ? 'Checked In'
+                                    : scanResult.result === 'ALREADY_CHECKED_IN'
+                                    ? 'Already Checked In'
+                                    : 'Not Checked In'}
+                                </strong>
+                              </p>
+                              {scanResult.checkedInAt && (
+                                <p>Check-in Time: <strong>{formatDateTime(scanResult.checkedInAt)}</strong></p>
+                              )}
+                            </div>
+                            <div className="pt-2">
+                              <button
+                                type="button"
+                                onClick={() => setScanResult(null)}
+                                className="inline-flex items-center rounded-lg bg-white/80 hover:bg-white px-3 py-1.5 text-xs font-semibold text-current border border-current/20 cursor-pointer"
+                              >
+                                Scan Next Ticket
+                              </button>
+                            </div>
                           </div>
                         </div>
                       </div>

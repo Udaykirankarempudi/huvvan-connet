@@ -2,10 +2,9 @@ import { mutation, query } from './_generated/server';
 import { v } from 'convex/values';
 import {
   deriveOpaqueTicketToken,
-  nextSequenceCode,
+  nextLifetimeCode,
   randomHex,
   requireSession,
-  requireVerifiedStudent,
   writeAuditLog,
 } from './lib/security';
 import { getEventRegistrationState, validateDynamicFormAnswers } from './lib/studentValidators';
@@ -33,7 +32,7 @@ export async function issueTicketIdempotent(
   }
 
   const now = Date.now();
-  const ticketCode = existing?.ticketCode ?? (await nextSequenceCode(ctx, 'ticket', 'HC-TKT'));
+  const ticketCode = existing?.ticketCode ?? (await nextLifetimeCode(ctx, 'T', now));
   const nonce = randomHex(12);
   const version = (existing?.tokenVersion ?? 0) + 1;
   const { token, tokenHash } = await deriveOpaqueTicketToken(ticketCode, nonce, version);
@@ -82,9 +81,13 @@ export const submitRegistration = mutation({
     sessionToken: v.string(),
     eventId: v.id('events'),
     answersJson: v.string(),
+    participantName: v.optional(v.string()),
+    participantMobile: v.optional(v.string()),
+    participantCollege: v.optional(v.string()),
+    participantEmail: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    const { user } = await requireVerifiedStudent(ctx, args.sessionToken);
+    const { user } = await requireSession(ctx, args.sessionToken, ['student']);
     const event = await ctx.db.get(args.eventId);
     if (!event) {
       throw new Error('This event is not open for registration.');
@@ -117,17 +120,48 @@ export const submitRegistration = mutation({
       .withIndex('by_event', (q) => q.eq('eventId', args.eventId))
       .unique();
 
+    const hasFourFieldPayload = Boolean(
+      args.participantName !== undefined ||
+        args.participantMobile !== undefined ||
+        args.participantCollege !== undefined ||
+        args.participantEmail !== undefined
+    );
+
     let parsedAnswers: Record<string, unknown> = {};
     try {
       parsedAnswers = JSON.parse(args.answersJson);
     } catch {
       throw new Error('Invalid registration form submission payload.');
     }
-    if (form?.fields?.length) {
+
+    if (hasFourFieldPayload) {
+      const pName = (args.participantName ?? '').trim().replace(/\s+/g, ' ');
+      const pMobile = (args.participantMobile ?? '').trim();
+      const pMobileDigits = pMobile.replace(/\D/g, '');
+      const pCollege = (args.participantCollege ?? '').trim().replace(/\s+/g, ' ');
+      const pEmail = (args.participantEmail ?? '').trim().toLowerCase();
+
+      if (pName.length < 2) throw new Error('Please enter your full name.');
+      if (pMobileDigits.length < 10 || pMobileDigits.length > 15) {
+        throw new Error('Please enter a valid mobile number (10 to 15 digits).');
+      }
+      if (pCollege.length < 2) throw new Error('Please enter your college name.');
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(pEmail)) {
+        throw new Error('Please enter a valid email address.');
+      }
+
+      parsedAnswers = {
+        ...parsedAnswers,
+        participantName: pName,
+        participantMobile: pMobile,
+        participantCollege: pCollege,
+        participantEmail: pEmail,
+      };
+    } else if (form?.fields?.length) {
       validateDynamicFormAnswers(form.fields, parsedAnswers);
     }
 
-    const registrationCode = await nextSequenceCode(ctx, 'registration', 'HC-REG');
+    const registrationCode = await nextLifetimeCode(ctx, 'R', now);
     const isFree = event.feeInr === 0;
 
     const regId = await ctx.db.insert('registrations', {
@@ -135,7 +169,7 @@ export const submitRegistration = mutation({
       eventId: args.eventId,
       userId: user._id,
       formVersion: form?.version ?? 1,
-      answersJson: args.answersJson,
+      answersJson: JSON.stringify(parsedAnswers),
       feeSnapshotInr: event.feeInr,
       status: isFree ? 'approved' : 'pending',
       paymentStatus: isFree ? 'not_required' : 'awaiting_submission',
@@ -263,9 +297,14 @@ export const reviewRegistration = mutation({
       updatedAt: now,
     });
 
-    // Free approved registrations immediately receive an idempotent ticket
-    if (args.decision === 'approved' && reg.feeSnapshotInr === 0) {
-      await issueTicketIdempotent(ctx, reg._id);
+    // Issue an idempotent ticket whenever approved AND (free OR payment already verified)
+    let issuedTicketCode: string | undefined;
+    const eligibleForTicket =
+      args.decision === 'approved' &&
+      (reg.feeSnapshotInr === 0 || reg.paymentStatus === 'verified');
+    if (eligibleForTicket) {
+      const ticket = await issueTicketIdempotent(ctx, reg._id);
+      issuedTicketCode = ticket?.ticketCode;
     }
 
     // Revoke ticket if registration is cancelled or rejected
@@ -291,9 +330,9 @@ export const reviewRegistration = mutation({
       title: `Registration ${args.decision.charAt(0).toUpperCase() + args.decision.slice(1)}`,
       message:
         args.decision === 'approved'
-          ? reg.feeSnapshotInr > 0
-            ? `Your registration ${reg.registrationCode} is approved. Please submit your manual UPI payment proof.`
-            : `Your registration ${reg.registrationCode} is approved and your digital ticket has been issued.`
+          ? reg.feeSnapshotInr > 0 && reg.paymentStatus !== 'verified'
+            ? `Your registration ${reg.registrationCode} is approved. Once your payment is verified by the Admin, your digital ticket will be issued automatically.`
+            : `Your registration ${reg.registrationCode} is approved and your digital ticket ${issuedTicketCode ?? ''} has been issued.`
           : `Your registration ${reg.registrationCode} was ${args.decision}. Reason: ${args.remarks ?? '—'}`,
       category: 'registration',
       read: false,
@@ -301,7 +340,12 @@ export const reviewRegistration = mutation({
     });
 
     await writeAuditLog(ctx, user, `REGISTRATION_${args.decision.toUpperCase()}`, 'registrations', reg._id, `${reg.registrationCode} ${args.remarks ?? ''}`);
-    return { ok: true };
+    return {
+      ok: true,
+      ticketCode: issuedTicketCode,
+      paymentVerificationPending:
+        args.decision === 'approved' && reg.feeSnapshotInr > 0 && reg.paymentStatus !== 'verified',
+    };
   },
 });
 
@@ -337,7 +381,7 @@ export const bulkApproveRegistrations = mutation({
         reviewedAt: now,
         updatedAt: now,
       });
-      if (reg.feeSnapshotInr === 0) {
+      if (reg.feeSnapshotInr === 0 || reg.paymentStatus === 'verified') {
         await issueTicketIdempotent(ctx, id);
       }
       succeeded.push(reg.registrationCode);

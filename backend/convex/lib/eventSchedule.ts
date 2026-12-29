@@ -1,5 +1,72 @@
 export const IST_OFFSET_MS = 330 * 60 * 1000; // UTC+05:30 (Asia/Kolkata, no DST)
 export const CHECK_IN_WINDOW_MS = 15 * 60 * 1000; // 15 minutes before program start
+export const DEFAULT_REMINDER_INTERVALS_MINUTES = [1440, 60, 15] as const;
+
+export function formatTime12hIst(hhmm?: string | null): string {
+  if (!hhmm || !isValidTimeHHMM(hhmm)) return '';
+  const [hStr, mStr] = hhmm.trim().split(':');
+  const h = Number(hStr);
+  const period = h >= 12 ? 'PM' : 'AM';
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${h12}:${mStr} ${period} IST`;
+}
+
+export function formatTimestampIst(ts?: number | null): string {
+  if (!ts || !Number.isFinite(ts)) return '—';
+  const shifted = new Date(ts + IST_OFFSET_MS);
+  const dd = String(shifted.getUTCDate()).padStart(2, '0');
+  const mm = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const yyyy = shifted.getUTCFullYear();
+  const h = shifted.getUTCHours();
+  const min = String(shifted.getUTCMinutes()).padStart(2, '0');
+  const period = h >= 12 ? 'PM' : 'AM';
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${dd}/${mm}/${yyyy}, ${h12}:${min} ${period} IST`;
+}
+
+export function buildScheduleUpdatedNotificationMessage(input: {
+  eventTitle: string;
+  sessionTitle?: string;
+  previousDate?: string;
+  previousStartTime?: string;
+  previousEndTime?: string;
+  newDate?: string;
+  newStartTime?: string;
+  newEndTime?: string;
+  checkInOpenAt?: number;
+  action: 'added' | 'updated' | 'removed';
+}): string {
+  const lines: string[] = [
+    'Dear Student,',
+    '',
+    `The program timings for ${input.eventTitle}${input.sessionTitle ? ` (${input.sessionTitle})` : ''} have been updated by the event organizer.`,
+    '',
+  ];
+  if (input.previousStartTime) {
+    const prevDatePrefix = input.previousDate ? `${formatDateOnlyDDMMYYYY(input.previousDate)}, ` : '';
+    lines.push(`Previous Start Time: ${prevDatePrefix}${formatTime12hIst(input.previousStartTime)}`);
+  }
+  if (input.newStartTime) {
+    const newDatePrefix = input.newDate ? `${formatDateOnlyDDMMYYYY(input.newDate)}, ` : '';
+    lines.push(`Updated Start Time: ${newDatePrefix}${formatTime12hIst(input.newStartTime)}`);
+  }
+  if (input.previousEndTime) {
+    lines.push(`Previous End Time: ${formatTime12hIst(input.previousEndTime)}`);
+  }
+  if (input.newEndTime) {
+    lines.push(`Updated End Time: ${formatTime12hIst(input.newEndTime)}`);
+  }
+  lines.push(
+    `Check-In Opens: ${input.checkInOpenAt ? formatTimestampIst(input.checkInOpenAt) : 'Pending Program Schedule'}`
+  );
+  lines.push(
+    '',
+    'Your digital ticket has been updated automatically. Please download the latest version before attending the event.',
+    '',
+    'HUVVAN PRIVATE LIMITED'
+  );
+  return lines.join('\n');
+}
 
 export const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 export const TIME_HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;

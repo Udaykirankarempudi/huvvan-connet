@@ -4,7 +4,7 @@ import { requireSession, writeAuditLog } from './lib/security';
 
 const DEFAULT_SETTINGS = {
   companyName: 'HUVVAN CONNECT',
-  tagline: 'Connect. Innovate. Build. Grow.',
+  tagline: 'Connect with the Future.',
   websiteTitle: 'HUVVAN CONNECT — Technology Events, Hackathons & Workshops',
   primaryColor: '#17145C',
   secondaryColor: '#7047F5',

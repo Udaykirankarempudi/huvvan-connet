@@ -45,7 +45,7 @@ export function resolveAuthorizedWorkspace(
   if (!input.authorizedRoles || input.authorizedRoles.length === 0) {
     return {
       allowed: false,
-      destination: '/login.html',
+      destination: '/',
       resolvedRole: null,
       usedDeepLink: false,
     };

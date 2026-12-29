@@ -1,11 +1,15 @@
 import { mutation, query } from './_generated/server';
 import { v } from 'convex/values';
-import { nextSequenceCode, requireSession, writeAuditLog } from './lib/security';
+import { nextEventCode, requireSession, writeAuditLog } from './lib/security';
 import {
   isEventTransitionAllowed,
   validateEventCapacityUpdate,
   validateEventDates,
 } from './lib/adminValidators';
+import {
+  notifyScheduleChange,
+  scheduleEventRemindersForVersion,
+} from './scheduleSync';
 import {
   MAX_BANNER_BYTES,
   computeAutomaticCheckInWindow,
@@ -63,13 +67,26 @@ export async function recalculateEventCheckInWindow(
     .collect();
   const summary = computeAutomaticCheckInWindow(sessions);
 
+  const now = Date.now();
   const patch: Record<string, any> = {
-    checkInMode: 'automatic' as const,
     programStartAt: summary.programStartAt,
-    checkInOpenAt: summary.checkInOpenAt,
-    checkInCloseAt: summary.checkInCloseAt,
-    updatedAt: Date.now(),
+    updatedAt: now,
   };
+
+  // Preserve explicit manual check-in overrides until an authorized Admin changes mode
+  if (event.checkInMode === 'legacy_manual') {
+    await ctx.db.patch(eventId, patch);
+    return {
+      ...summary,
+      checkInOpenAt: event.checkInOpenAt,
+      checkInCloseAt: event.checkInCloseAt,
+      preservedManualOverride: true,
+    };
+  }
+
+  patch.checkInMode = 'automatic' as const;
+  patch.checkInOpenAt = summary.checkInOpenAt;
+  patch.checkInCloseAt = summary.checkInCloseAt;
 
   // Preserve legacy manual check-in timings for audit purposes when first switching to automatic
   if (
@@ -81,7 +98,7 @@ export async function recalculateEventCheckInWindow(
   }
 
   await ctx.db.patch(eventId, patch);
-  return summary;
+  return { ...summary, preservedManualOverride: false };
 }
 
 export async function enrichEventForDisplay(ctx: QueryCtx, event: any) {
@@ -425,8 +442,8 @@ export const createEvent = mutation({
       if (!blob) throw new Error('Uploaded event banner could not be found.');
     }
 
-    const eventCode = await nextSequenceCode(ctx, 'event', 'HC-EVT');
     const now = Date.now();
+    const eventCode = await nextEventCode(ctx, args.category, now);
     const eventId = await ctx.db.insert('events', {
       eventCode,
       title: args.title.trim(),
@@ -689,6 +706,8 @@ export const addEventProgram = mutation({
     const validated = validateProgramSessionInput(args, eventStartDate, eventEndDate);
 
     const now = Date.now();
+    const prevCheckInOpenAt = event.checkInOpenAt;
+    const nextVersion = (event.scheduleVersion ?? 0) + 1;
     const programId = await ctx.db.insert('eventPrograms', {
       eventId: args.eventId,
       title: validated.title,
@@ -699,21 +718,66 @@ export const addEventProgram = mutation({
       startAt: validated.startAt,
       endAt: validated.endAt,
       status: 'active',
+      scheduleVersion: nextVersion,
+      updatedBy: user._id,
       createdBy: user._id,
       createdAt: now,
       updatedAt: now,
     });
 
     const summary = await recalculateEventCheckInWindow(ctx, args.eventId);
+    await ctx.db.patch(args.eventId, {
+      scheduleVersion: nextVersion,
+      scheduleUpdatedBy: user._id,
+      scheduleUpdatedAt: now,
+    });
+
+    await ctx.db.insert('eventScheduleHistory', {
+      eventId: args.eventId,
+      programId,
+      scheduleVersion: nextVersion,
+      action: 'added',
+      sessionTitle: validated.title,
+      newDate: validated.programDate,
+      newStartTime: validated.startTime,
+      newEndTime: validated.endTime,
+      previousCheckInOpenAt: prevCheckInOpenAt,
+      newCheckInOpenAt: summary.checkInOpenAt,
+      updatedBy: user._id,
+      updatedAt: now,
+    });
+
+    const reminders = await scheduleEventRemindersForVersion(ctx, {
+      eventId: args.eventId,
+      scheduleVersion: nextVersion,
+      programStartAt: summary.programStartAt,
+      eventStatus: event.status,
+      now,
+    });
+
+    const notifications = await notifyScheduleChange(ctx, {
+      eventId: args.eventId,
+      eventTitle: event.title,
+      scheduleVersion: nextVersion,
+      actorUserId: user._id,
+      action: 'added',
+      sessionTitle: validated.title,
+      newDate: validated.programDate,
+      newStartTime: validated.startTime,
+      newEndTime: validated.endTime,
+      checkInOpenAt: summary.checkInOpenAt,
+      now,
+    });
+
     await writeAuditLog(
       ctx,
       user,
       'PROGRAM_SCHEDULE_ADDED',
       'eventPrograms',
       programId,
-      `${event.eventCode}: Added "${validated.title}" (${formatDateOnlyDDMMYYYY(validated.programDate)} ${validated.startTime} IST). Automatic check-in updated.`
+      `${event.eventCode} (v${nextVersion}): Added "${validated.title}" (${formatDateOnlyDDMMYYYY(validated.programDate)} ${validated.startTime}${validated.endTime ? `–${validated.endTime}` : ''} IST). Check-in recalculated; notified ${notifications.studentsNotified} students, ${notifications.hostsNotified} hosts; scheduled ${reminders.scheduled} reminders.`
     );
-    return { programId, ...summary };
+    return { programId, scheduleVersion: nextVersion, changed: true, notifications, reminders, ...summary };
   },
 });
 
@@ -738,6 +802,32 @@ export const updateEventProgram = mutation({
     const eventStartDate = event.startDate ?? timestampToIstDateOnly(event.startAt);
     const eventEndDate = event.endDate ?? timestampToIstDateOnly(event.endAt);
     const validated = validateProgramSessionInput(args, eventStartDate, eventEndDate);
+    const nextStatus = args.status ?? program.status;
+
+    const timingChanged =
+      program.programDate !== validated.programDate ||
+      program.startTime !== validated.startTime ||
+      (program.endTime ?? undefined) !== (validated.endTime ?? undefined) ||
+      program.status !== nextStatus;
+    const metaChanged =
+      program.title !== validated.title ||
+      (program.description ?? undefined) !== (validated.description ?? undefined);
+
+    if (!timingChanged && !metaChanged) {
+      return {
+        ok: true,
+        changed: false,
+        scheduleVersion: event.scheduleVersion ?? 0,
+        scheduleStatus: event.programStartAt ? 'scheduled' : 'pending_schedule',
+        programStartAt: event.programStartAt,
+        checkInOpenAt: event.checkInOpenAt,
+        checkInCloseAt: event.checkInCloseAt,
+      };
+    }
+
+    const now = Date.now();
+    const prevCheckInOpenAt = event.checkInOpenAt;
+    const nextVersion = timingChanged ? (event.scheduleVersion ?? 0) + 1 : event.scheduleVersion ?? 0;
 
     await ctx.db.patch(args.programId, {
       title: validated.title,
@@ -747,20 +837,77 @@ export const updateEventProgram = mutation({
       description: validated.description,
       startAt: validated.startAt,
       endAt: validated.endAt,
-      status: args.status ?? program.status,
-      updatedAt: Date.now(),
+      status: nextStatus,
+      scheduleVersion: nextVersion,
+      updatedBy: user._id,
+      updatedAt: now,
     });
 
     const summary = await recalculateEventCheckInWindow(ctx, program.eventId);
+
+    let notifications = { studentsNotified: 0, hostsNotified: 0, adminsNotified: 0 };
+    let reminders = { cancelled: 0, scheduled: 0 };
+
+    if (timingChanged) {
+      await ctx.db.patch(program.eventId, {
+        scheduleVersion: nextVersion,
+        scheduleUpdatedBy: user._id,
+        scheduleUpdatedAt: now,
+      });
+
+      await ctx.db.insert('eventScheduleHistory', {
+        eventId: program.eventId,
+        programId: args.programId,
+        scheduleVersion: nextVersion,
+        action: 'updated',
+        sessionTitle: validated.title,
+        previousDate: program.programDate,
+        previousStartTime: program.startTime,
+        previousEndTime: program.endTime,
+        newDate: validated.programDate,
+        newStartTime: validated.startTime,
+        newEndTime: validated.endTime,
+        previousCheckInOpenAt: prevCheckInOpenAt,
+        newCheckInOpenAt: summary.checkInOpenAt,
+        updatedBy: user._id,
+        updatedAt: now,
+      });
+
+      reminders = await scheduleEventRemindersForVersion(ctx, {
+        eventId: program.eventId,
+        scheduleVersion: nextVersion,
+        programStartAt: summary.programStartAt,
+        eventStatus: event.status,
+        now,
+      });
+
+      notifications = await notifyScheduleChange(ctx, {
+        eventId: program.eventId,
+        eventTitle: event.title,
+        scheduleVersion: nextVersion,
+        actorUserId: user._id,
+        action: 'updated',
+        sessionTitle: validated.title,
+        previousDate: program.programDate,
+        previousStartTime: program.startTime,
+        previousEndTime: program.endTime,
+        newDate: validated.programDate,
+        newStartTime: validated.startTime,
+        newEndTime: validated.endTime,
+        checkInOpenAt: summary.checkInOpenAt,
+        now,
+      });
+    }
+
     await writeAuditLog(
       ctx,
       user,
       'PROGRAM_SCHEDULE_UPDATED',
       'eventPrograms',
       args.programId,
-      `${event.eventCode}: Updated "${validated.title}" (${formatDateOnlyDDMMYYYY(validated.programDate)} ${validated.startTime} IST, status=${args.status ?? program.status}). Automatic check-in recalculated.`
+      `${event.eventCode} (v${nextVersion}): Updated "${validated.title}" (${formatDateOnlyDDMMYYYY(validated.programDate)} ${validated.startTime}${validated.endTime ? `–${validated.endTime}` : ''} IST, timingChanged=${timingChanged}). Notified ${notifications.studentsNotified} students, ${notifications.hostsNotified} hosts; rescheduled ${reminders.scheduled} reminders (cancelled ${reminders.cancelled}).`
     );
-    return { ok: true, ...summary };
+    return { ok: true, changed: true, timingChanged, scheduleVersion: nextVersion, notifications, reminders, ...summary };
   },
 });
 
@@ -776,22 +923,71 @@ export const removeEventProgram = mutation({
     const event = await ctx.db.get(program.eventId);
     if (!event) throw new Error('Parent event not found.');
 
+    const now = Date.now();
+    const prevCheckInOpenAt = event.checkInOpenAt;
+    const nextVersion = (event.scheduleVersion ?? 0) + 1;
+
     await ctx.db.patch(args.programId, {
       status: 'cancelled',
-      deletedAt: Date.now(),
-      updatedAt: Date.now(),
+      deletedAt: now,
+      scheduleVersion: nextVersion,
+      updatedBy: user._id,
+      updatedAt: now,
     });
 
     const summary = await recalculateEventCheckInWindow(ctx, program.eventId);
+    await ctx.db.patch(program.eventId, {
+      scheduleVersion: nextVersion,
+      scheduleUpdatedBy: user._id,
+      scheduleUpdatedAt: now,
+    });
+
+    await ctx.db.insert('eventScheduleHistory', {
+      eventId: program.eventId,
+      programId: args.programId,
+      scheduleVersion: nextVersion,
+      action: 'removed',
+      sessionTitle: program.title,
+      previousDate: program.programDate,
+      previousStartTime: program.startTime,
+      previousEndTime: program.endTime,
+      previousCheckInOpenAt: prevCheckInOpenAt,
+      newCheckInOpenAt: summary.checkInOpenAt,
+      updatedBy: user._id,
+      updatedAt: now,
+    });
+
+    const reminders = await scheduleEventRemindersForVersion(ctx, {
+      eventId: program.eventId,
+      scheduleVersion: nextVersion,
+      programStartAt: summary.programStartAt,
+      eventStatus: event.status,
+      now,
+    });
+
+    const notifications = await notifyScheduleChange(ctx, {
+      eventId: program.eventId,
+      eventTitle: event.title,
+      scheduleVersion: nextVersion,
+      actorUserId: user._id,
+      action: 'removed',
+      sessionTitle: program.title,
+      previousDate: program.programDate,
+      previousStartTime: program.startTime,
+      previousEndTime: program.endTime,
+      checkInOpenAt: summary.checkInOpenAt,
+      now,
+    });
+
     await writeAuditLog(
       ctx,
       user,
       'PROGRAM_SCHEDULE_REMOVED',
       'eventPrograms',
       args.programId,
-      `${event.eventCode}: Removed "${program.title}". Schedule status is now ${summary.scheduleStatus}.`
+      `${event.eventCode} (v${nextVersion}): Removed "${program.title}". Schedule status is now ${summary.scheduleStatus}; notified ${notifications.studentsNotified} students, ${notifications.hostsNotified} hosts.`
     );
-    return { ok: true, ...summary };
+    return { ok: true, scheduleVersion: nextVersion, notifications, reminders, ...summary };
   },
 });
 
@@ -963,8 +1159,8 @@ export const duplicateEventDraft = mutation({
     const { user } = await requireSession(ctx, args.sessionToken, ['admin']);
     const src = await ctx.db.get(args.eventId);
     if (!src) throw new Error('Event not found.');
-    const eventCode = await nextSequenceCode(ctx, 'event', 'HC-EVT');
     const now = Date.now();
+    const eventCode = await nextEventCode(ctx, src.category, now);
     const startDate = src.startDate ?? timestampToIstDateOnly(src.startAt);
     const endDate = src.endDate ?? timestampToIstDateOnly(src.endAt);
     const registrationOpenDate =

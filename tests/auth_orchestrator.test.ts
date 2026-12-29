@@ -157,7 +157,7 @@ describe('Workspace Registry & Intelligent Route Resolver', () => {
     // No roles -> denied safely
     expect(
       resolveAuthorizedWorkspace({ authorizedRoles: [] })
-    ).toMatchObject({ allowed: false, destination: '/login.html' });
+    ).toMatchObject({ allowed: false, destination: '/' });
   });
 
   it('maps lifecycle states cleanly to state machine phases and messages', () => {

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
+import { useClerk } from '@clerk/react';
 import {
   BarChart3,
   Bell,
@@ -10,12 +11,8 @@ import {
   CreditCard,
   Download,
   Eye,
-  FileSpreadsheet,
   FileText,
-  Globe,
-  History,
   LayoutDashboard,
-  ListChecks,
   Pencil,
   Plus,
   RefreshCw,
@@ -29,9 +26,11 @@ import {
 import { api } from '../lib/api';
 import type { Id } from '../../../backend/convex/_generated/dataModel';
 import { getSessionToken, setSessionToken } from '../lib/session';
+import { useUnreadSidebarBadges } from '../lib/useUnreadSidebarBadges';
 import { downloadCsv, formatCurrencyINR, formatDate, formatDateOnlyDDMMYYYY, formatDateTime, timestampToIstDateOnly } from '../lib/format';
 import { AppShell } from '../components/AppShell';
-import { StatCard } from '../components/StatCard';
+import { SignatureHeroPanel } from '../components/dashboard/SignatureHeroPanel';
+import { UnifiedMetricsStrip } from '../components/dashboard/UnifiedMetricsStrip';
 import { StatusBadge } from '../components/StatusBadge';
 import { BarChartCard } from '../components/Charts';
 import { Dialog } from '../components/Dialog';
@@ -41,11 +40,14 @@ import { PaymentQrUpload, type UploadedPaymentQrState } from '../components/Paym
 import { DateOnlyField } from '../components/DateOnlyField';
 import { ProgramScheduleSection } from '../components/ProgramScheduleSection';
 import { AccountRequestsSection } from '../components/AccountRequestsSection';
+import { AdminStudentsManager } from '../components/AdminStudentsManager';
+import { AuthenticatedPaymentProof } from '../components/AuthenticatedPaymentProof';
 import { ClerkEmailLinkCard } from '../components/ClerkEmailLinkCard';
 import { Toast, type ToastMessage } from '../components/Toast';
 import { EmptyState } from '../components/EmptyState';
 
 export const AdminDashboard: React.FC = () => {
+  const { signOut } = useClerk();
   const sessionToken = getSessionToken() ?? '';
   const me = useQuery(api.auth.me, { sessionToken });
   const metrics = useQuery(api.operations.getAdminDashboardMetrics, sessionToken ? { sessionToken } : 'skip') as any;
@@ -56,9 +58,7 @@ export const AdminDashboard: React.FC = () => {
   const tickets = useQuery(api.tickets.listTicketsAdmin, sessionToken ? { sessionToken } : 'skip') as any[] | undefined;
   const students = useQuery(api.operations.listUsersByRole, sessionToken ? { sessionToken, role: 'student' } : 'skip') as any[] | undefined;
   const hosts = useQuery(api.operations.listUsersByRole, sessionToken ? { sessionToken, role: 'host' } : 'skip') as any[] | undefined;
-  const auditLogs = useQuery(api.operations.listAuditLogs, sessionToken ? { sessionToken } : 'skip') as any[] | undefined;
-  const sheetsData = useQuery(api.operations.getSheetsIntegration, sessionToken ? { sessionToken } : 'skip') as any;
-  const cmsData = useQuery(api.cms.getCmsEditorData, sessionToken ? { sessionToken } : 'skip') as any;
+  const adminNotifications = useQuery(api.operations.listMyNotifications, sessionToken ? { sessionToken } : 'skip') as any[] | undefined;
 
   const logoutMutation = useMutation(api.auth.logout);
   const createEvent = useMutation(api.events.createEvent);
@@ -83,13 +83,14 @@ export const AdminDashboard: React.FC = () => {
   const toggleSuspend = useMutation(api.operations.toggleUserSuspension);
   const revokeUserSessions = useMutation(api.auth.revokeUserSessions);
   const sendAnnouncement = useMutation(api.operations.sendAnnouncement);
-  const saveSheetsConfig = useMutation(api.operations.saveSheetsConfig);
-  const queueSheetsSync = useMutation(api.operations.queueSheetsSync);
-  const saveCmsDraft = useMutation(api.cms.saveSettingsDraft);
-  const publishCms = useMutation(api.cms.publishSettings);
-  const saveRegistrationForm = useMutation(api.events.saveRegistrationForm);
 
   const [tab, setTab] = useState('dashboard');
+  const adminBadges = useUnreadSidebarBadges(
+    sessionToken,
+    adminNotifications,
+    tab,
+    Boolean(me && me.role === 'admin')
+  );
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [dialogState, setDialogState] = useState<{
     open: boolean;
@@ -100,7 +101,6 @@ export const AdminDashboard: React.FC = () => {
     fields: ConfirmField[];
     onConfirm: (values: Record<string, string>) => Promise<void>;
   }>({ open: false, title: '', confirmLabel: 'Confirm', fields: [], onConfirm: async () => {} });
-  const [formEventId, setFormEventId] = useState<string>('');
   const [eventModalOpen, setEventModalOpen] = useState(false);
   const [editingEvent, setEditingEvent] = useState<any>(null);
   const [viewingEvent, setViewingEvent] = useState<any>(null);
@@ -152,7 +152,6 @@ export const AdminDashboard: React.FC = () => {
   const [upiForm, setUpiForm] = useState({ upiId: '', payeeName: 'HUVVAN CONNECT', instructions: 'Include your registration ID in payment remarks.', enabled: true });
   const [hostForm, setHostForm] = useState({ fullName: '', email: '', username: '', password: '' });
   const [announcement, setAnnouncement] = useState({ title: '', message: '', targetAudience: 'active_students' as const });
-  const [sheetsForm, setSheetsForm] = useState({ spreadsheetId: '', enabled: true, autoSync: false });
 
   const runAction = async (fn: () => Promise<any>, okText: string) => {
     try {
@@ -168,7 +167,7 @@ export const AdminDashboard: React.FC = () => {
       <div className="min-h-screen bg-[#F7F7FF] flex items-center justify-center p-6">
         <div className="hc-card p-8 max-w-md w-full text-center">
           <h1 className="font-display text-xl font-bold text-[#171936]">Admin Session Required</h1>
-          <a href="/login.html" className="mt-5 hc-btn-primary">Sign In</a>
+          <a href="/admin/login/" className="mt-5 hc-btn-primary">Sign In</a>
         </div>
       </div>
     );
@@ -182,9 +181,18 @@ export const AdminDashboard: React.FC = () => {
   }
 
   const handleLogout = async () => {
-    await logoutMutation({ sessionToken });
+    try {
+      if (sessionToken) await logoutMutation({ sessionToken });
+    } catch {
+      // Proceed with local cleanup even if backend revocation fails
+    }
     setSessionToken(null);
-    window.location.href = '/login.html';
+    try {
+      await signOut();
+    } catch {
+      // Proceed to login screen if identity sign-out throws
+    }
+    window.location.href = '/admin/login/';
   };
 
   return (
@@ -197,21 +205,19 @@ export const AdminDashboard: React.FC = () => {
       activeTab={tab}
       onSelectTab={setTab}
       onLogout={handleLogout}
+      unreadNotifications={adminBadges.notifications}
+      onOpenNotifications={() => setTab('notifications')}
       navItems={[
         { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-        { id: 'cms', label: 'Website & Branding', icon: Globe },
-        { id: 'events', label: 'Events', icon: Calendar, badge: (events ?? []).length },
-        { id: 'forms', label: 'Registration Forms', icon: ListChecks },
-        { id: 'students', label: 'Students', icon: Users },
-        { id: 'registrations', label: 'Registrations', icon: ClipboardList, badge: metrics?.pendingApprovals },
-        { id: 'payments', label: 'Payment Verification', icon: CreditCard, badge: metrics?.awaitingPayments },
-        { id: 'refunds', label: 'Refunds', icon: RotateCcw },
-        { id: 'tickets', label: 'Tickets & Attendance', icon: Ticket },
-        { id: 'hosts', label: 'Hosts', icon: UserCog },
-        { id: 'sheets', label: 'Google Sheets', icon: FileSpreadsheet },
-        { id: 'notifications', label: 'Notifications', icon: Bell },
+        { id: 'events', label: 'Events', icon: Calendar, badge: adminBadges.events },
+        { id: 'students', label: 'Students', icon: Users, badge: adminBadges.students },
+        { id: 'registrations', label: 'Registrations', icon: ClipboardList, badge: adminBadges.registrations },
+        { id: 'payments', label: 'Payment Verification', icon: CreditCard, badge: adminBadges.payments },
+        { id: 'refunds', label: 'Refunds', icon: RotateCcw, badge: adminBadges.refunds },
+        { id: 'tickets', label: 'Tickets & Attendance', icon: Ticket, badge: adminBadges.tickets },
+        { id: 'hosts', label: 'Hosts', icon: UserCog, badge: adminBadges.hosts },
+        { id: 'notifications', label: 'Notifications', icon: Bell, badge: adminBadges.notifications },
         { id: 'reports', label: 'Reports', icon: BarChart3 },
-        { id: 'audit', label: 'Audit Logs', icon: History },
         { id: 'settings', label: 'Settings', icon: Settings },
       ]}
     >
@@ -219,31 +225,56 @@ export const AdminDashboard: React.FC = () => {
 
       {tab === 'dashboard' && (
         <div className="space-y-6">
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <StatCard label="Total Events" value={metrics?.totalEvents ?? 0} icon={Calendar} accent="indigo" />
-            <StatCard label="Total Students" value={metrics?.totalStudents ?? 0} icon={Users} accent="blue" />
-            <StatCard label="Total Registrations" value={metrics?.totalRegistrations ?? 0} icon={FileText} accent="violet" />
-            <StatCard label="Pending Approvals" value={metrics?.pendingApprovals ?? 0} icon={ClipboardList} accent="amber" />
-            <StatCard label="Awaiting Payment" value={metrics?.awaitingPayments ?? 0} icon={CreditCard} accent="amber" />
-            <StatCard label="Net Verified Revenue" value={formatCurrencyINR(metrics?.netRevenue ?? 0)} hint={`Gross ${formatCurrencyINR(metrics?.verifiedGross ?? 0)}`} icon={CheckCircle2} accent="emerald" />
-            <StatCard label="Completed Refunds" value={formatCurrencyINR(metrics?.completedRefunds ?? 0)} icon={RotateCcw} accent="rose" />
-            <StatCard label="Attendance Rate" value={`${metrics?.attendanceRate ?? 0}%`} hint={`${metrics?.checkedInCount ?? 0} / ${metrics?.issuedTickets ?? 0} tickets`} icon={Ticket} accent="violet" />
-          </div>
+          <SignatureHeroPanel
+            eyebrow="Executive Control Centre"
+            heading={
+              <>
+                Administration <span className="rmd-text-gold">Overview.</span>
+              </>
+            }
+            description="Manage events, verify payments, review registrations, and monitor live attendance across HUVVAN CONNECT."
+            artworkSrc="/assets/metallic/admin-arch.jpg"
+            artworkAlt=""
+            actions={
+              <>
+                <button type="button" onClick={() => setEventModalOpen(true)} className="hc-btn-primary px-4 py-2.5 text-xs">
+                  <Plus className="h-4 w-4" /> Create Event
+                </button>
+                <button type="button" onClick={() => setTab('payments')} className="hc-btn-secondary px-4 py-2.5 text-xs">
+                  <CreditCard className="h-4 w-4" /> Verify Payments ({metrics?.awaitingPayments ?? 0})
+                </button>
+              </>
+            }
+          />
+
+          <UnifiedMetricsStrip
+            title="Unified Business Metrics"
+            columns={4}
+            items={[
+              { label: 'Total Events', value: metrics?.totalEvents ?? 0, icon: Calendar, tone: 'silver', onClick: () => setTab('events') },
+              { label: 'Total Students', value: metrics?.totalStudents ?? 0, icon: Users, tone: 'silver', onClick: () => setTab('students') },
+              { label: 'Total Registrations', value: metrics?.totalRegistrations ?? 0, icon: FileText, tone: 'gold', onClick: () => setTab('registrations') },
+              { label: 'Pending Approvals', value: metrics?.pendingApprovals ?? 0, icon: ClipboardList, tone: 'warning', onClick: () => setTab('registrations') },
+              { label: 'Awaiting Payment', value: metrics?.awaitingPayments ?? 0, icon: CreditCard, tone: 'warning', onClick: () => setTab('payments') },
+              { label: 'Net Verified Revenue', value: formatCurrencyINR(metrics?.netRevenue ?? 0), hint: `Gross ${formatCurrencyINR(metrics?.verifiedGross ?? 0)}`, icon: CheckCircle2, tone: 'success', onClick: () => setTab('payments') },
+              { label: 'Completed Refunds', value: formatCurrencyINR(metrics?.completedRefunds ?? 0), icon: RotateCcw, tone: 'danger', onClick: () => setTab('refunds') },
+              { label: 'Attendance Rate', value: `${metrics?.attendanceRate ?? 0}%`, hint: `${metrics?.checkedInCount ?? 0} / ${metrics?.issuedTickets ?? 0} tickets`, icon: Ticket, tone: 'gold', onClick: () => setTab('tickets') },
+            ]}
+          />
 
           <div className="grid gap-6 lg:grid-cols-2">
             <BarChartCard
               title="Event Registration Performance"
-              subtitle="Live counts derived from Convex registrations"
+              subtitle="Live registration counts"
               data={metrics?.eventPerformance ?? []}
               primaryLabel="registrations"
             />
             <div className="hc-card p-5 space-y-3">
               <h3 className="font-display text-base font-bold text-[#171936]">Quick Actions</h3>
-              <div className="grid gap-2.5 sm:grid-cols-2">
+              <div className="grid gap-2.5 sm:grid-cols-3">
                 <button type="button" onClick={() => setEventModalOpen(true)} className="hc-btn-primary text-xs justify-start"><Plus className="h-4 w-4" /> Create Event</button>
                 <button type="button" onClick={() => setTab('registrations')} className="hc-btn-secondary text-xs justify-start"><ClipboardList className="h-4 w-4" /> Review Approvals ({metrics?.pendingApprovals ?? 0})</button>
                 <button type="button" onClick={() => setTab('payments')} className="hc-btn-secondary text-xs justify-start"><CreditCard className="h-4 w-4" /> Verify Payments ({metrics?.awaitingPayments ?? 0})</button>
-                <button type="button" onClick={() => setTab('sheets')} className="hc-btn-secondary text-xs justify-start"><FileSpreadsheet className="h-4 w-4" /> Google Sheets Sync</button>
               </div>
               <div className="pt-3 border-t border-[#E8E8F5] text-xs text-[#747895]">
                 Net Revenue = Verified Gross Payments minus Completed Refunds. Unverified UPI submissions are never counted as revenue.
@@ -291,48 +322,6 @@ export const AdminDashboard: React.FC = () => {
             </div>
           </div>
 
-          <div className="hc-card p-5">
-            <h3 className="font-display text-base font-bold text-[#171936] mb-3">Recent Activity</h3>
-            {(metrics?.recentActivity ?? []).length === 0 ? (
-              <p className="text-xs text-[#747895]">No recent audit activity recorded yet.</p>
-            ) : (
-              <ul className="space-y-2 text-xs">
-                {(metrics?.recentActivity ?? []).map((item: any) => (
-                  <li key={item._id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#F7F7FF] px-3 py-2">
-                    <span className="font-mono font-semibold text-[#17145C]">{item.action}</span>
-                    <span className="text-[#747895] flex-1 truncate">{item.details}</span>
-                    <span className="text-[#9CA0B8] shrink-0">{formatDateTime(item.createdAt)}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        </div>
-      )}
-
-      {tab === 'cms' && (
-        <div className="hc-card p-6 max-w-3xl space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="font-display text-lg font-bold text-[#171936]">Website &amp; Branding CMS</h2>
-              <p className="text-xs text-[#747895]">Unpublished drafts never appear on the public website until explicitly published.</p>
-            </div>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => runAction(() => publishCms({ sessionToken }), 'Website branding published live.')}
-                className="hc-btn-primary text-xs"
-              >
-                Publish Live
-              </button>
-            </div>
-          </div>
-          {cmsData?.draft && (
-            <CmsDraftForm
-              initial={cmsData.draft}
-              onSave={(vals) => runAction(() => saveCmsDraft({ sessionToken, ...vals }), 'Draft saved. Click Publish Live when ready.')}
-            />
-          )}
         </div>
       )}
 
@@ -350,7 +339,12 @@ export const AdminDashboard: React.FC = () => {
             if (eventDateFilter === 'past' && e.endAt >= now) return false;
             if (eventSearch.trim()) {
               const q = eventSearch.toLowerCase();
-              return e.title.toLowerCase().includes(q) || e.eventCode.toLowerCase().includes(q) || e.venue.toLowerCase().includes(q);
+              return (
+                e.title.toLowerCase().includes(q) ||
+                e.eventCode.toLowerCase().includes(q) ||
+                e.category.toLowerCase().includes(q) ||
+                e.venue.toLowerCase().includes(q)
+              );
             }
             return true;
           })
@@ -377,7 +371,7 @@ export const AdminDashboard: React.FC = () => {
             <div className="hc-card p-4 flex flex-wrap gap-2.5 items-center">
               <input
                 className="hc-input flex-1 min-w-[200px] max-w-xs text-xs py-2"
-                placeholder="Search event name or code…"
+                placeholder="Search Event ID, name, or category…"
                 value={eventSearch}
                 onChange={(e) => setEventSearch(e.target.value)}
               />
@@ -605,63 +599,8 @@ export const AdminDashboard: React.FC = () => {
         );
       })()}
 
-      {tab === 'forms' && (
-        <RegistrationFormBuilder
-          events={events ?? []}
-          selectedEventId={formEventId || events?.[0]?._id || ''}
-          onSelectEvent={setFormEventId}
-          sessionToken={sessionToken}
-          onSave={(eventId, fields) =>
-            runAction(() => saveRegistrationForm({ sessionToken, eventId: eventId as Id<'events'>, fields }), 'Registration form version saved.')
-          }
-        />
-      )}
-
       {tab === 'students' && (
-        <div className="space-y-4">
-          <div className="flex justify-between items-center">
-            <h2 className="font-display text-lg font-bold text-[#171936]">Student Management</h2>
-            <button
-              type="button"
-              onClick={() =>
-                downloadCsv(
-                  'huvvan-students.csv',
-                  ['Name', 'Email', 'Institution', 'Department', 'Year', 'Status'],
-                  (students ?? []).map((s) => [s.fullName, s.email, s.institution, s.department, s.academicYear, s.status])
-                )
-              }
-              className="hc-btn-secondary text-xs"
-            >
-              <Download className="h-3.5 w-3.5" /> Export CSV
-            </button>
-          </div>
-          <div className="hc-table-wrap">
-            <table className="hc-table">
-              <thead>
-                <tr><th>Name</th><th>Email</th><th>Institution</th><th>Status</th><th>Action</th></tr>
-              </thead>
-              <tbody>
-                {(students ?? []).map((s) => (
-                  <tr key={s._id}>
-                    <td className="font-semibold">{s.fullName}</td>
-                    <td className="text-xs text-[#747895]">{s.email}</td>
-                    <td className="text-xs">{s.institution}</td>
-                    <td><StatusBadge status={s.status} /></td>
-                    <td>
-                      <button
-                        type="button"
-                        onClick={() => runAction(() => toggleSuspend({ sessionToken, userId: s._id, suspend: s.status !== 'suspended' }), s.status === 'suspended' ? 'Student reactivated.' : 'Student suspended & sessions revoked.')}
-                        className="hc-btn-secondary text-xs py-1 px-2.5"
-                      >
-                        {s.status === 'suspended' ? 'Reactivate' : 'Suspend'}
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
+        <AdminStudentsManager sessionToken={sessionToken} onNotify={setToast} />
       )}
 
       {tab === 'registrations' && (
@@ -728,7 +667,20 @@ export const AdminDashboard: React.FC = () => {
                     <td>
                       {r.status === 'pending' && (
                         <div className="flex gap-1.5">
-                          <button type="button" onClick={() => runAction(() => reviewReg({ sessionToken, registrationId: r._id, decision: 'approved' }), `${r.registrationCode} approved.`)} className="hc-btn-primary text-[11px] py-1 px-2.5">Approve</button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              runAction(
+                                () => reviewReg({ sessionToken, registrationId: r._id, decision: 'approved' }),
+                                r.feeSnapshotInr > 0 && r.paymentStatus !== 'verified'
+                                  ? `${r.registrationCode} approved. Verify payment in Payments tab to issue ticket.`
+                                  : `${r.registrationCode} approved & ticket issued.`
+                              )
+                            }
+                            className="hc-btn-primary text-[11px] py-1 px-2.5"
+                          >
+                            Approve
+                          </button>
                           <button
                             type="button"
                             onClick={() =>
@@ -749,6 +701,15 @@ export const AdminDashboard: React.FC = () => {
                             Reject
                           </button>
                         </div>
+                      )}
+                      {r.status === 'approved' && r.feeSnapshotInr > 0 && r.paymentStatus !== 'verified' && (
+                        <button
+                          type="button"
+                          onClick={() => setTab('payments')}
+                          className="hc-btn-primary text-[11px] py-1 px-2.5"
+                        >
+                          Verify Payment →
+                        </button>
                       )}
                     </td>
                   </tr>
@@ -839,7 +800,7 @@ export const AdminDashboard: React.FC = () => {
                     <td className="text-xs font-semibold whitespace-nowrap">{formatCurrencyINR(p.reportedAmountInr)}</td>
                     <td className="font-mono text-xs">{p.utrReference}</td>
                     <td>
-                      {p.proofUrl ? (
+                      {p.hasProof || p.proofStorageId ? (
                         <button
                           type="button"
                           onClick={() => setPreviewProofPayment(p)}
@@ -856,7 +817,42 @@ export const AdminDashboard: React.FC = () => {
                     <td>
                       {p.status === 'under_review' && (
                         <div className="flex flex-wrap gap-1.5">
-                          <button type="button" onClick={() => runAction(() => verifyPayment({ sessionToken, paymentId: p._id, decision: 'verified', verifiedAmountInr: p.reportedAmountInr, remarks: 'Verified against bank/UPI statement.' }), 'Payment verified & ticket issued.')} className="hc-btn-primary text-[11px] py-1 px-2.5 min-h-[1.75rem]">Approve</button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDialogState({
+                                open: true,
+                                title: 'Confirm Payment Approval',
+                                description: `Verify genuine payment for ${p.studentName} • ${p.eventTitle} • ₹${p.reportedAmountInr} • UTR: ${p.utrReference}. Approving will verify payment, approve the registration, and automatically generate the Student's digital ticket.`,
+                                confirmLabel: 'Confirm & Approve',
+                                fields: [
+                                  {
+                                    key: 'remarks',
+                                    label: 'Verification Remarks',
+                                    type: 'textarea',
+                                    required: true,
+                                    defaultValue: 'Verified against bank/UPI statement.',
+                                  },
+                                ],
+                                onConfirm: async (vals) => {
+                                  await runAction(
+                                    () =>
+                                      verifyPayment({
+                                        sessionToken,
+                                        paymentId: p._id,
+                                        decision: 'verified',
+                                        verifiedAmountInr: p.reportedAmountInr,
+                                        remarks: vals.remarks,
+                                      }),
+                                    'Payment verified, registration approved & ticket generated!'
+                                  );
+                                },
+                              })
+                            }
+                            className="hc-btn-primary text-[11px] py-1 px-2.5 min-h-[1.75rem]"
+                          >
+                            Approve
+                          </button>
                           <button
                             type="button"
                             onClick={() =>
@@ -897,9 +893,19 @@ export const AdminDashboard: React.FC = () => {
                         </div>
                       )}
                       {p.status === 'verified' && (
-                        <button
-                          type="button"
-                          onClick={() => {
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {p.ticketCode && (
+                            <button
+                              type="button"
+                              onClick={() => setTab('tickets')}
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 border border-emerald-200 px-2 py-1 text-[11px] font-mono font-semibold text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+                            >
+                              {p.ticketCode}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
                             const maxRefund = (p.verifiedAmountInr ?? p.reportedAmountInr) - (p.refundedTotal ?? 0);
                             setDialogState({
                               open: true,
@@ -931,6 +937,7 @@ export const AdminDashboard: React.FC = () => {
                         >
                           Record Refund
                         </button>
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -978,7 +985,7 @@ export const AdminDashboard: React.FC = () => {
           <div className="hc-table-wrap">
             <table className="hc-table">
               <thead>
-                <tr><th>Ticket ID</th><th>Student</th><th>Event</th><th>Version</th><th>Status</th><th>Checked In</th><th>Actions</th></tr>
+                <tr><th>Ticket ID</th><th>Student</th><th>Event</th><th>Schedule</th><th>Version</th><th>Status</th><th>Checked In</th><th>Actions</th></tr>
               </thead>
               <tbody>
                 {(tickets ?? []).map((t) => (
@@ -986,6 +993,10 @@ export const AdminDashboard: React.FC = () => {
                     <td className="font-mono text-xs font-semibold">{t.ticketCode}</td>
                     <td className="text-xs font-semibold">{t.studentName}</td>
                     <td className="text-xs">{t.eventTitle}</td>
+                    <td className="text-[11px] text-[#747895]">
+                      {t.programDate ? formatDateOnlyDDMMYYYY(t.programDate) : '—'}
+                      {t.programStartTime ? ` • ${t.programStartTime}${t.programEndTime ? `–${t.programEndTime}` : ''} IST` : ''}
+                    </td>
                     <td className="text-xs">v{t.tokenVersion}</td>
                     <td><StatusBadge status={t.status} /></td>
                     <td className="text-xs">{t.checkedInAt ? formatDateTime(t.checkedInAt) : '—'}</td>
@@ -1096,7 +1107,7 @@ export const AdminDashboard: React.FC = () => {
                         )}
                         {h.clerkLinked && (
                           <span className="rounded-full bg-blue-50 border border-blue-200 px-2 py-0.5 text-[10px] font-semibold text-[#3987FF]">
-                            Clerk Linked
+                            Email Verified
                           </span>
                         )}
                         {h.emailVerified && (
@@ -1162,29 +1173,6 @@ export const AdminDashboard: React.FC = () => {
         </div>
       )}
 
-      {tab === 'sheets' && (
-        <div className="space-y-5 max-w-3xl">
-          <div className="hc-card p-6 space-y-4">
-            <h2 className="font-display text-lg font-bold text-[#171936]">Google Sheets Private Reporting</h2>
-            <p className="text-xs text-[#747895]">
-              Convex remains the sole source of truth. Google Sheets never approves registrations, verifies payments, or authorizes check-ins. Passwords, OTPs, sessions, ticket tokens, and private screenshot links are never exported.
-            </p>
-            <div className="flex flex-wrap gap-1.5">
-              {(sheetsData?.tabs ?? []).map((t: string) => (
-                <span key={t} className="rounded-full bg-[#EDE8FF] px-2.5 py-1 text-[11px] font-semibold text-[#5B33E0]">{t}</span>
-              ))}
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <input className="hc-input max-w-sm" placeholder="Private Spreadsheet ID" value={sheetsForm.spreadsheetId} onChange={(e) => setSheetsForm({ ...sheetsForm, spreadsheetId: e.target.value })} />
-              <button type="button" onClick={() => runAction(() => saveSheetsConfig({ sessionToken, ...sheetsForm }), 'Sheets configuration saved.')} className="hc-btn-secondary text-xs">Save Config</button>
-            </div>
-            <button type="button" onClick={() => runAction(() => queueSheetsSync({ sessionToken }), 'Queued safe reporting sync for all 8 tabs.')} className="hc-btn-primary text-xs">
-              Queue Full Sync (8 Tabs)
-            </button>
-          </div>
-        </div>
-      )}
-
       {tab === 'notifications' && (
         <form
           onSubmit={(e) => {
@@ -1214,7 +1202,7 @@ export const AdminDashboard: React.FC = () => {
       {tab === 'reports' && (
         <div className="hc-card p-6 space-y-4 max-w-3xl">
           <h2 className="font-display text-lg font-bold text-[#171936]">Operational Reports &amp; Exports</h2>
-          <p className="text-sm text-[#747895]">Download sanitized CSV reports derived strictly from Convex records.</p>
+          <p className="text-sm text-[#747895]">Download sanitized CSV reports from your platform records.</p>
           <div className="flex flex-wrap gap-3">
             <button type="button" onClick={() => downloadCsv('huvvan-registrations.csv', ['Reg Code', 'Student', 'Event', 'Status', 'Payment'], (registrations ?? []).map((r) => [r.registrationCode, r.studentName, r.eventTitle, r.status, r.paymentStatus]))} className="hc-btn-secondary text-xs"><Download className="h-3.5 w-3.5" /> Registrations CSV</button>
             <button type="button" onClick={() => downloadCsv('huvvan-payments.csv', ['Reg', 'UTR', 'Reported', 'Verified', 'Status'], (payments ?? []).map((p) => [p.registrationCode, p.utrReference, p.reportedAmountInr, p.verifiedAmountInr ?? 0, p.status]))} className="hc-btn-secondary text-xs"><Download className="h-3.5 w-3.5" /> Payments CSV</button>
@@ -1223,30 +1211,9 @@ export const AdminDashboard: React.FC = () => {
         </div>
       )}
 
-      {tab === 'audit' && (
-        <div className="hc-table-wrap">
-          <table className="hc-table">
-            <thead>
-              <tr><th>Time</th><th>Actor</th><th>Role</th><th>Action</th><th>Details</th></tr>
-            </thead>
-            <tbody>
-              {(auditLogs ?? []).map((l) => (
-                <tr key={l._id}>
-                  <td className="text-xs text-[#747895] whitespace-nowrap">{formatDateTime(l.createdAt)}</td>
-                  <td className="text-xs font-medium">{l.actorEmail}</td>
-                  <td><StatusBadge status={l.actorRole} /></td>
-                  <td className="font-mono text-xs font-semibold text-[#17145C]">{l.action}</td>
-                  <td className="text-xs text-[#747895]">{l.details}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-
       {tab === 'settings' && (
         <div className="space-y-6 max-w-5xl">
-          <ClerkEmailLinkCard sessionToken={sessionToken} />
+          <ClerkEmailLinkCard sessionToken={sessionToken} hideConnectedBanner />
           <AccountRequestsSection
             sessionToken={sessionToken}
             onNotify={(type, text) => setToast({ type, text })}
@@ -1257,7 +1224,7 @@ export const AdminDashboard: React.FC = () => {
               Signed in as <strong>{me.fullName}</strong> ({me.email}). Active role: <StatusBadge status={me.role} />
             </p>
             <p className="text-xs text-[#747895]">
-              HUVVAN CONNECT uses three active roles: Admin, Student, and Host. Server-side Convex guards enforce role isolation and protect the final active Admin account from suspension.
+              HUVVAN CONNECT uses three active roles: Admin, Student, and Host. Server-side security controls enforce role isolation and protect the final active Admin account from suspension.
             </p>
           </div>
           <form
@@ -1671,7 +1638,10 @@ export const AdminDashboard: React.FC = () => {
             </div>
 
             {newEvent.registrationType === 'paid' && (
-              <div className="rounded-xl border border-[#D8CEFF] bg-[#F7F5FF] p-4 space-y-3">
+              <div
+                className="rounded-xl border border-[rgba(212,175,55,0.25)] p-4 space-y-3"
+                style={{ background: 'linear-gradient(160deg, #1C1C1C 0%, #141414 100%)' }}
+              >
                 <PaymentQrUpload
                   sessionToken={sessionToken}
                   value={newEventPayQr}
@@ -1680,29 +1650,29 @@ export const AdminDashboard: React.FC = () => {
                 />
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div>
-                    <label className="hc-label">Payment Recipient Name *</label>
+                    <label className="hc-label !text-[#F5F5F5]">Payment Recipient Name *</label>
                     <input
                       required
-                      className="hc-input"
+                      className="hc-input !bg-[#101010] !border-[rgba(212,175,55,0.25)] !text-[#F5F5F5] placeholder:!text-[#71717A] focus:!border-[#D4AF37]"
                       value={newEvent.payeeName}
                       onChange={(e) => setNewEvent({ ...newEvent, payeeName: e.target.value })}
                       placeholder="e.g. HUVVAN CONNECT"
                     />
                   </div>
                   <div>
-                    <label className="hc-label">UPI ID (optional)</label>
+                    <label className="hc-label !text-[#F5F5F5]">UPI ID (optional)</label>
                     <input
-                      className="hc-input"
+                      className="hc-input !bg-[#101010] !border-[rgba(212,175,55,0.25)] !text-[#F5F5F5] placeholder:!text-[#71717A] focus:!border-[#D4AF37]"
                       value={newEvent.upiId}
                       onChange={(e) => setNewEvent({ ...newEvent, upiId: e.target.value })}
                       placeholder="e.g. orgname@bank"
                     />
                   </div>
                   <div className="sm:col-span-2">
-                    <label className="hc-label">Payment Instructions</label>
+                    <label className="hc-label !text-[#F5F5F5]">Payment Instructions</label>
                     <textarea
                       rows={2}
-                      className="hc-input"
+                      className="hc-input !bg-[#101010] !border-[rgba(212,175,55,0.25)] !text-[#F5F5F5] placeholder:!text-[#71717A] focus:!border-[#D4AF37]"
                       value={newEvent.paymentInstructions}
                       onChange={(e) => setNewEvent({ ...newEvent, paymentInstructions: e.target.value })}
                     />
@@ -1772,6 +1742,8 @@ export const AdminDashboard: React.FC = () => {
                 checkInOpenAt={liveEvent.checkInOpenAt}
                 checkInCloseAt={liveEvent.checkInCloseAt}
                 programStartAt={liveEvent.programStartAt}
+                registeredCount={liveEvent.registrationCount ?? liveEvent.registeredCount ?? 0}
+                scheduleVersion={liveEvent.scheduleVersion ?? 0}
                 onChanged={(msg) => setToast({ type: 'success', text: msg })}
               />
               {liveEvent.deletedAt && (
@@ -2024,6 +1996,8 @@ export const AdminDashboard: React.FC = () => {
                   checkInOpenAt={liveEvent.checkInOpenAt}
                   checkInCloseAt={liveEvent.checkInCloseAt}
                   programStartAt={liveEvent.programStartAt}
+                  registeredCount={liveEvent.registrationCount ?? liveEvent.registeredCount ?? 0}
+                  scheduleVersion={liveEvent.scheduleVersion ?? 0}
                   onChanged={(msg) => setToast({ type: 'success', text: msg })}
                 />
               </section>
@@ -2075,7 +2049,10 @@ export const AdminDashboard: React.FC = () => {
                   </div>
                 </div>
                 {editingEvent.registrationType === 'paid' && (
-                  <div className="rounded-xl border border-[#D8CEFF] bg-[#F7F5FF] p-4 space-y-3">
+                  <div
+                    className="rounded-xl border border-[rgba(212,175,55,0.25)] p-4 space-y-3"
+                    style={{ background: 'linear-gradient(160deg, #1C1C1C 0%, #141414 100%)' }}
+                  >
                     <PaymentQrUpload
                       sessionToken={sessionToken}
                       value={editEventPayQr}
@@ -2084,27 +2061,27 @@ export const AdminDashboard: React.FC = () => {
                     />
                     <div className="grid gap-3 sm:grid-cols-2">
                       <div>
-                        <label className="hc-label">Payment Recipient Name *</label>
+                        <label className="hc-label !text-[#F5F5F5]">Payment Recipient Name *</label>
                         <input
                           required
-                          className="hc-input"
+                          className="hc-input !bg-[#101010] !border-[rgba(212,175,55,0.25)] !text-[#F5F5F5] placeholder:!text-[#71717A] focus:!border-[#D4AF37]"
                           value={editingEvent.payeeName ?? ''}
                           onChange={(e) => setEditingEvent({ ...editingEvent, payeeName: e.target.value })}
                         />
                       </div>
                       <div>
-                        <label className="hc-label">UPI ID (optional)</label>
+                        <label className="hc-label !text-[#F5F5F5]">UPI ID (optional)</label>
                         <input
-                          className="hc-input"
+                          className="hc-input !bg-[#101010] !border-[rgba(212,175,55,0.25)] !text-[#F5F5F5] placeholder:!text-[#71717A] focus:!border-[#D4AF37]"
                           value={editingEvent.upiId ?? ''}
                           onChange={(e) => setEditingEvent({ ...editingEvent, upiId: e.target.value })}
                         />
                       </div>
                       <div className="sm:col-span-2">
-                        <label className="hc-label">Payment Instructions</label>
+                        <label className="hc-label !text-[#F5F5F5]">Payment Instructions</label>
                         <textarea
                           rows={2}
-                          className="hc-input"
+                          className="hc-input !bg-[#101010] !border-[rgba(212,175,55,0.25)] !text-[#F5F5F5] placeholder:!text-[#71717A] focus:!border-[#D4AF37]"
                           value={editingEvent.paymentInstructions ?? ''}
                           onChange={(e) => setEditingEvent({ ...editingEvent, paymentInstructions: e.target.value })}
                         />
@@ -2132,12 +2109,12 @@ export const AdminDashboard: React.FC = () => {
               <p><strong>Entry Fee:</strong> {formatCurrencyINR(previewProofPayment.reportedAmountInr)}</p>
               <p><strong>Status:</strong> <StatusBadge status={previewProofPayment.status} /></p>
             </div>
-            {previewProofPayment.proofUrl ? (
+            {previewProofPayment.hasProof || previewProofPayment.proofStorageId ? (
               <div className="rounded-xl border border-[#E8E8F5] bg-white p-2">
-                <img
-                  src={previewProofPayment.proofUrl}
+                <AuthenticatedPaymentProof
+                  paymentId={previewProofPayment._id}
+                  sessionToken={sessionToken}
                   alt={`Payment proof for ${previewProofPayment.utrReference}`}
-                  className="w-full max-h-[55vh] object-contain rounded-lg"
                 />
               </div>
             ) : (
@@ -2161,190 +2138,6 @@ export const AdminDashboard: React.FC = () => {
         onConfirm={dialogState.onConfirm}
       />
     </AppShell>
-  );
-};
-
-interface FormBuilderField {
-  id: string;
-  label: string;
-  type: 'text' | 'dropdown' | 'checkbox' | 'radio';
-  required: boolean;
-  options?: string[];
-  placeholder?: string;
-}
-
-const RegistrationFormBuilder: React.FC<{
-  events: any[];
-  selectedEventId: string;
-  onSelectEvent: (id: string) => void;
-  sessionToken: string;
-  onSave: (eventId: string, fields: FormBuilderField[]) => Promise<void>;
-}> = ({ events, selectedEventId, onSelectEvent, sessionToken, onSave }) => {
-  const formData = useQuery(
-    api.events.getRegistrationFormAdmin,
-    selectedEventId && sessionToken ? { sessionToken, eventId: selectedEventId as Id<'events'> } : 'skip'
-  ) as { current?: { version: number; fields: FormBuilderField[] }; history?: { _id: string; version: number; savedAt: number }[] } | undefined;
-
-  const [fields, setFields] = useState<FormBuilderField[]>([]);
-  const [label, setLabel] = useState('');
-  const [type, setType] = useState<FormBuilderField['type']>('text');
-  const [required, setRequired] = useState(true);
-  const [optionsCsv, setOptionsCsv] = useState('');
-
-  React.useEffect(() => {
-    setFields(formData?.current?.fields ?? []);
-  }, [formData?.current?.version, selectedEventId]);
-
-  if (events.length === 0) {
-    return (
-      <EmptyState
-        icon={ListChecks}
-        title="No Events Available"
-        description="Create an event first to build its versioned dynamic registration form."
-      />
-    );
-  }
-
-  const addField = () => {
-    if (!label.trim()) return;
-    const next: FormBuilderField = {
-      id: `f_${Date.now()}`,
-      label: label.trim(),
-      type,
-      required,
-      options: type === 'dropdown' || type === 'radio' ? optionsCsv.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
-    };
-    setFields((prev) => [...prev, next]);
-    setLabel('');
-    setOptionsCsv('');
-  };
-
-  return (
-    <div className="space-y-5 max-w-4xl">
-      <div className="hc-card p-5 flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="font-display text-lg font-bold text-[#171936]">Dynamic Registration Form Builder</h2>
-          <p className="text-xs text-[#747895]">
-            Every save creates a new immutable version while preserving past submissions.
-          </p>
-        </div>
-        <select className="hc-input max-w-xs" value={selectedEventId} onChange={(e) => onSelectEvent(e.target.value)} aria-label="Select event">
-          {events.map((ev) => (
-            <option key={ev._id} value={ev._id}>{ev.title} ({ev.eventCode})</option>
-          ))}
-        </select>
-      </div>
-
-      <div className="hc-card p-5 space-y-4">
-        <h3 className="font-display text-sm font-bold text-[#171936]">Add Field</h3>
-        <div className="grid gap-3 sm:grid-cols-4">
-          <input className="hc-input sm:col-span-2" placeholder="Question label (e.g. GitHub Profile URL)" value={label} onChange={(e) => setLabel(e.target.value)} />
-          <select className="hc-input" value={type} onChange={(e) => setType(e.target.value as FormBuilderField['type'])} aria-label="Field type">
-            <option value="text">Text</option>
-            <option value="dropdown">Dropdown</option>
-            <option value="checkbox">Checkbox</option>
-            <option value="radio">Radio button</option>
-          </select>
-          <button type="button" onClick={addField} className="hc-btn-secondary text-xs">
-            <Plus className="h-3.5 w-3.5" /> Add Field
-          </button>
-        </div>
-        {(type === 'dropdown' || type === 'radio') && (
-          <input className="hc-input" placeholder="Comma-separated options (e.g. Beginner, Intermediate, Advanced)" value={optionsCsv} onChange={(e) => setOptionsCsv(e.target.value)} />
-        )}
-        <label className="inline-flex items-center gap-2 text-xs text-[#171936] cursor-pointer">
-          <input type="checkbox" checked={required} onChange={(e) => setRequired(e.target.checked)} />
-          Required field
-        </label>
-      </div>
-
-      <div className="hc-card p-5 space-y-3">
-        <div className="flex items-center justify-between">
-          <h3 className="font-display text-sm font-bold text-[#171936]">
-            Current Form Fields {formData?.current ? `(v${formData.current.version})` : '(Not saved yet)'}
-          </h3>
-          <button type="button" onClick={() => onSave(selectedEventId, fields)} className="hc-btn-primary text-xs">
-            Save New Version
-          </button>
-        </div>
-        {fields.length === 0 ? (
-          <p className="text-xs text-[#747895]">No custom fields added yet. Default student profile details are always collected.</p>
-        ) : (
-          <ul className="space-y-2">
-            {fields.map((f, idx) => (
-              <li key={f.id} className="flex items-center justify-between gap-3 rounded-xl border border-[#E8E8F5] bg-[#F7F7FF] px-3.5 py-2.5 text-sm">
-                <div>
-                  <p className="font-semibold text-[#171936]">
-                    {idx + 1}. {f.label} {f.required && <span className="text-red-500">*</span>}
-                  </p>
-                  <p className="text-[11px] text-[#747895]">
-                    Type: {f.type}{f.options?.length ? ` • Options: ${f.options.join(', ')}` : ''}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setFields((prev) => prev.filter((item) => item.id !== f.id))}
-                  className="rounded-lg p-1.5 text-red-600 hover:bg-red-50 cursor-pointer"
-                  aria-label={`Remove ${f.label}`}
-                >
-                  <Trash2 className="h-4 w-4" />
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
-
-      {(formData?.history?.length ?? 0) > 0 && (
-        <div className="hc-card p-5">
-          <h3 className="font-display text-sm font-bold text-[#171936] mb-2">Version History</h3>
-          <div className="flex flex-wrap gap-2">
-            {formData!.history!.map((h) => (
-              <span key={h._id} className="rounded-full bg-[#EDE8FF] px-3 py-1 text-xs font-semibold text-[#5B33E0]">
-                v{h.version} • {formatDateTime(h.savedAt)}
-              </span>
-            ))}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-};
-
-const CmsDraftForm: React.FC<{ initial: any; onSave: (v: any) => void }> = ({ initial, onSave }) => {
-  const [form, setForm] = useState({
-    companyName: initial.companyName ?? 'HUVVAN CONNECT',
-    tagline: initial.tagline ?? 'Connect. Innovate. Build. Grow.',
-    websiteTitle: initial.websiteTitle ?? '',
-    primaryColor: initial.primaryColor ?? '#17145C',
-    secondaryColor: initial.secondaryColor ?? '#7047F5',
-    accentColor: initial.accentColor ?? '#3987FF',
-    contactEmail: initial.contactEmail ?? '',
-    contactPhone: initial.contactPhone ?? '',
-    address: initial.address ?? '',
-    socialLinks: initial.socialLinks ?? { github: '', linkedin: '', x: '', instagram: '' },
-    termsText: initial.termsText ?? '',
-    privacyText: initial.privacyText ?? '',
-    footerText: initial.footerText ?? '',
-  });
-  return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault();
-        onSave(form);
-      }}
-      className="grid gap-3 sm:grid-cols-2"
-    >
-      <input className="hc-input" value={form.companyName} onChange={(e) => setForm({ ...form, companyName: e.target.value })} placeholder="Company Name" />
-      <input className="hc-input" value={form.tagline} onChange={(e) => setForm({ ...form, tagline: e.target.value })} placeholder="Tagline" />
-      <input className="hc-input sm:col-span-2" value={form.websiteTitle} onChange={(e) => setForm({ ...form, websiteTitle: e.target.value })} placeholder="Website Title" />
-      <input className="hc-input" value={form.contactEmail} onChange={(e) => setForm({ ...form, contactEmail: e.target.value })} placeholder="Contact Email" />
-      <input className="hc-input" value={form.contactPhone} onChange={(e) => setForm({ ...form, contactPhone: e.target.value })} placeholder="Contact Phone" />
-      <input className="hc-input sm:col-span-2" value={form.footerText} onChange={(e) => setForm({ ...form, footerText: e.target.value })} placeholder="Footer Text" />
-      <div className="sm:col-span-2">
-        <button type="submit" className="hc-btn-secondary text-xs">Save Draft</button>
-      </div>
-    </form>
   );
 };
 

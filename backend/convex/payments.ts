@@ -1,6 +1,6 @@
-import { mutation, query } from './_generated/server';
+import { internalQuery, mutation, query } from './_generated/server';
 import { v } from 'convex/values';
-import { requireSession, requireVerifiedStudent, writeAuditLog } from './lib/security';
+import { requireSession, writeAuditLog } from './lib/security';
 import { validatePaymentProofInput } from './lib/studentValidators';
 import { validateRefundRequest } from './lib/adminValidators';
 import {
@@ -159,7 +159,7 @@ export const submitPaymentProof = mutation({
     studentRemarks: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    const { user } = await requireVerifiedStudent(ctx, args.sessionToken);
+    const { user } = await requireSession(ctx, args.sessionToken, ['student']);
     const reg = await ctx.db.get(args.registrationId);
     if (!reg || reg.userId !== user._id) {
       throw new Error('Registration not found or access denied.');
@@ -255,7 +255,9 @@ export const listMyPayments = query({
             ...p,
             eventTitle: event?.title ?? '',
             registrationCode: reg?.registrationCode ?? '',
-            proofUrl: p.proofStorageId ? await ctx.storage.getUrl(p.proofStorageId) : null,
+            hasProof: Boolean(p.proofStorageId),
+            proofEndpoint: p.proofStorageId ? `/api/payments/proof?paymentId=${p._id}` : null,
+            proofUrl: null,
           };
         })
     );
@@ -288,10 +290,57 @@ export const listPaymentsAdmin = query({
             registrationCode: reg?.registrationCode ?? '',
             expectedFeeInr: reg?.feeSnapshotInr ?? 0,
             refundedTotal,
-            proofUrl: p.proofStorageId ? await ctx.storage.getUrl(p.proofStorageId) : null,
+            hasProof: Boolean(p.proofStorageId),
+            proofEndpoint: p.proofStorageId ? `/api/payments/proof?paymentId=${p._id}` : null,
+            proofUrl: null,
           };
         })
     );
+  },
+});
+
+/**
+ * Internal authorization check used exclusively by `http.ts` GET /api/payments/proof.
+ * Validates session, role, and ownership:
+ * - Admin: allowed for payment verification.
+ * - Student: allowed ONLY for their own payment record.
+ * - Host / unauthenticated / cross-Student: strictly rejected.
+ */
+export const authorizePaymentProofAccess = internalQuery({
+  args: {
+    sessionToken: v.optional(v.string()),
+    paymentId: v.string(),
+  },
+  handler: async (ctx, args) => {
+    let auth;
+    try {
+      auth = await requireSession(ctx, args.sessionToken);
+    } catch {
+      return { ok: false as const, status: 401, error: 'Authentication required.' };
+    }
+
+    const { user } = auth;
+    const normalizedId = ctx.db.normalizeId('payments', args.paymentId);
+    if (!normalizedId) {
+      return { ok: false as const, status: 400, error: 'Invalid payment reference.' };
+    }
+
+    const payment = await ctx.db.get(normalizedId);
+    if (!payment || !payment.proofStorageId) {
+      return { ok: false as const, status: 404, error: 'Payment proof not found.' };
+    }
+
+    const isAdmin = user.role === 'admin';
+    const isOwningStudent = user.role === 'student' && payment.userId === user._id;
+    if (!isAdmin && !isOwningStudent) {
+      return { ok: false as const, status: 403, error: 'Forbidden: Not authorized to access this payment proof.' };
+    }
+
+    return {
+      ok: true as const,
+      storageId: payment.proofStorageId,
+      paymentId: payment._id,
+    };
   },
 });
 
@@ -308,6 +357,12 @@ export const verifyPayment = mutation({
     const payment = await ctx.db.get(args.paymentId);
     if (!payment) throw new Error('Payment record not found.');
     if (payment.status === 'verified' && args.decision === 'verified') {
+      // Idempotently ensure ticket exists if payment was already verified
+      const regExisting = await ctx.db.get(payment.registrationId);
+      if (regExisting && regExisting.status === 'approved') {
+        const t = await issueTicketIdempotent(ctx, regExisting._id);
+        return { ok: true, alreadyVerified: true, ticketCode: t?.ticketCode };
+      }
       throw new Error('This payment has already been verified.');
     }
     const reg = await ctx.db.get(payment.registrationId);
@@ -336,8 +391,10 @@ export const verifyPayment = mutation({
       updatedAt: now,
     });
 
+    let issuedTicketCode: string | undefined;
     if (args.decision === 'verified') {
-      await issueTicketIdempotent(ctx, reg._id);
+      const issued = await issueTicketIdempotent(ctx, reg._id);
+      issuedTicketCode = issued?.ticketCode;
     }
 
     await ctx.db.insert('notifications', {
@@ -345,7 +402,7 @@ export const verifyPayment = mutation({
       title: `Payment ${args.decision.replace(/_/g, ' ')}`,
       message:
         args.decision === 'verified'
-          ? `Your payment (UTR ${payment.utrReference}) was manually verified. Your entry ticket is issued.`
+          ? `Your payment (UTR ${payment.utrReference}) was manually verified. Your entry ticket ${issuedTicketCode ?? ''} is issued.`
           : `Payment update for UTR ${payment.utrReference}: ${args.remarks}`,
       category: 'payment',
       read: false,
@@ -353,10 +410,9 @@ export const verifyPayment = mutation({
     });
 
     await writeAuditLog(ctx, user, `PAYMENT_${args.decision.toUpperCase()}`, 'payments', payment._id, `UTR ${payment.utrReference} — ${args.remarks}`);
-    return { ok: true };
+    return { ok: true, ticketCode: issuedTicketCode };
   },
 });
-
 export const recordRefund = mutation({
   args: {
     sessionToken: v.string(),

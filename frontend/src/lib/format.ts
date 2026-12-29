@@ -1,4 +1,9 @@
-export { formatDateOnlyDDMMYYYY, timestampToIstDateOnly } from '../../../backend/convex/lib/eventSchedule';
+export {
+  formatDateOnlyDDMMYYYY,
+  formatTime12hIst,
+  formatTimestampIst,
+  timestampToIstDateOnly,
+} from '../../../backend/convex/lib/eventSchedule';
 
 export function formatCurrencyINR(amount: number): string {
   return new Intl.NumberFormat('en-IN', {

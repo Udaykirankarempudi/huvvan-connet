@@ -21,6 +21,7 @@ import {
   writeAuditLog,
 } from './lib/security';
 import { getOtpProviderAvailability } from './lib/otpProvider';
+import { recordStudentProfileChangeAggregate } from './lib/studentAggregates';
 
 const OTP_COOLDOWN_MS = 60 * 1000;
 const OTP_EXPIRY_MS = 10 * 60 * 1000;
@@ -34,6 +35,8 @@ function sanitizeUser(user: any) {
     _id: user._id,
     email: user.email,
     username: user.username,
+    studentId: user.studentId ?? (user.role === 'student' ? user.username.toUpperCase() : undefined),
+    loginNameKey: user.loginNameKey ?? undefined,
     role: user.role,
     status: user.status,
     fullName: user.fullName,
@@ -346,7 +349,12 @@ export const login = mutation({
       throw new Error('Your account has been suspended. Contact an administrator.');
     }
 
-    const valid = await verifyPassword(args.password, user.passwordSalt, user.passwordHash);
+    const valid = await verifyPassword(
+      args.password,
+      user.passwordSalt,
+      user.passwordHash,
+      user.passwordAlgo
+    );
     if (!valid) {
       const attempts = user.failedLoginAttempts + 1;
       await ctx.db.patch(user._id, {
@@ -561,14 +569,25 @@ export const updateMyProfile = mutation({
   handler: async (ctx, args) => {
     const { user } = await requireSession(ctx, args.sessionToken);
     const normalizedPhone = args.phone.trim() ? normalizePhone(args.phone) : user.phone;
+    const nextInstitution = args.institution.trim();
+    const nextDepartment = args.department.trim();
     await ctx.db.patch(user._id, {
       fullName: args.fullName.trim(),
       phone: normalizedPhone,
-      institution: args.institution.trim(),
-      department: args.department.trim(),
+      institution: nextInstitution,
+      department: nextDepartment,
       academicYear: args.academicYear.trim(),
       updatedAt: Date.now(),
     });
+    if (user.role === 'student') {
+      await recordStudentProfileChangeAggregate(ctx, {
+        status: user.status,
+        oldInstitution: user.institution,
+        newInstitution: nextInstitution,
+        oldDepartment: user.department,
+        newDepartment: nextDepartment,
+      });
+    }
     return { ok: true };
   },
 });

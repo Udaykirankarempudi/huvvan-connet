@@ -1,6 +1,7 @@
 import { mutation, query } from './_generated/server';
 import { v } from 'convex/values';
 import { hashPassword, requireSession, writeAuditLog } from './lib/security';
+import { recordStudentStatusChangeAggregate } from './lib/studentAggregates';
 
 const SHEET_TABS = [
   'Students',
@@ -74,7 +75,8 @@ export const listMyNotifications = query({
     const items = await ctx.db
       .query('notifications')
       .withIndex('by_user', (q) => q.eq('userId', user._id))
-      .collect();
+      .order('desc')
+      .take(200);
     return items.sort((a, b) => b.createdAt - a.createdAt);
   },
 });
@@ -104,6 +106,61 @@ export const markAllNotificationsRead = mutation({
         await ctx.db.patch(item._id, { read: true });
         updated++;
       }
+    }
+    return { updated };
+  },
+});
+
+/**
+ * Marks unread notifications for a specific Student sidebar category as read
+ * up to `upToCreatedAt` so updates arriving concurrently are never cleared.
+ * Preserves all notification history and enforces strict per-Student ownership.
+ */
+export const markNotificationsByCategoryRead = mutation({
+  args: {
+    sessionToken: v.string(),
+    tab: v.union(
+      v.literal('events'),
+      v.literal('students'),
+      v.literal('registrations'),
+      v.literal('payments'),
+      v.literal('refunds'),
+      v.literal('tickets'),
+      v.literal('digital_tickets'),
+      v.literal('hosts'),
+      v.literal('attendance'),
+      v.literal('notifications')
+    ),
+    upToCreatedAt: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    const { user } = await requireSession(ctx, args.sessionToken);
+    const cutoff = args.upToCreatedAt ?? Date.now();
+    const categoryMap: Record<string, string[] | null> = {
+      events: ['event', 'event_assignment', 'host_assignment'],
+      students: ['student_account'],
+      registrations: ['registration'],
+      payments: ['payment'],
+      refunds: ['refund'],
+      tickets: ['ticket', 'attendance'],
+      digital_tickets: ['ticket'],
+      hosts: ['host_assignment', 'account_request'],
+      attendance: ['attendance'],
+      notifications: null, // All categories
+    };
+    const allowedCats = categoryMap[args.tab];
+    const items = await ctx.db
+      .query('notifications')
+      .withIndex('by_user', (q) => q.eq('userId', user._id))
+      .collect();
+
+    let updated = 0;
+    for (const item of items) {
+      if (item.read) continue;
+      if (item.createdAt > cutoff) continue;
+      if (allowedCats && !allowedCats.includes(item.category)) continue;
+      await ctx.db.patch(item._id, { read: true });
+      updated++;
     }
     return { updated };
   },
@@ -292,10 +349,20 @@ export const toggleUserSuspension = mutation({
         throw new Error('Cannot suspend the final active Admin account.');
       }
     }
+    const oldStatus = target.status;
+    const newStatus = args.suspend ? 'suspended' : 'active';
     await ctx.db.patch(target._id, {
-      status: args.suspend ? 'suspended' : 'active',
+      status: newStatus,
       updatedAt: Date.now(),
     });
+    if (target.role === 'student') {
+      await recordStudentStatusChangeAggregate(ctx, {
+        oldStatus,
+        newStatus,
+        institution: target.institution,
+        department: target.department,
+      });
+    }
     if (args.suspend) {
       const sessions = await ctx.db.query('sessions').withIndex('by_user', (q) => q.eq('userId', target._id)).collect();
       for (const s of sessions) {

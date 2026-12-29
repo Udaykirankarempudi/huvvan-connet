@@ -1,8 +1,65 @@
-import { mutation, query } from './_generated/server';
+import { internalMutation, mutation, query } from './_generated/server';
 import { v } from 'convex/values';
-import { deriveOpaqueTicketToken, randomHex, requireSession, writeAuditLog } from './lib/security';
-import { timestampToIstDateOnly } from './lib/eventSchedule';
+import {
+  deriveOpaqueTicketToken,
+  nextLifetimeCode,
+  randomHex,
+  requireSession,
+  writeAuditLog,
+} from './lib/security';
+import { evaluateAutomaticCheckInState, timestampToIstDateOnly } from './lib/eventSchedule';
 import { issueTicketIdempotent } from './registrations';
+
+async function resolveAuthoritativeSchedule(ctx: any, event: any) {
+  if (!event) {
+    return {
+      primarySessionTitle: '',
+      programDate: '',
+      programStartTime: '',
+      programEndTime: '',
+      programStartAt: 0,
+      programEndAt: undefined as number | undefined,
+      checkInOpenAt: undefined as number | undefined,
+      checkInCloseAt: undefined as number | undefined,
+      checkInStatus: 'pending_schedule',
+      scheduleVersion: 0,
+      scheduleUpdatedAt: 0,
+      programs: [] as any[],
+    };
+  }
+  const sessions = (
+    await ctx.db
+      .query('eventPrograms')
+      .withIndex('by_event', (q: any) => q.eq('eventId', event._id))
+      .collect()
+  )
+    .filter((p: any) => !p.deletedAt && p.status === 'active')
+    .sort((a: any, b: any) => a.startAt - b.startAt);
+  const primary = sessions[0];
+  const checkInEval = evaluateAutomaticCheckInState(event, Date.now());
+  return {
+    primarySessionTitle: primary?.title ?? '',
+    programDate: primary?.programDate ?? event.startDate ?? timestampToIstDateOnly(event.startAt),
+    programStartTime: primary?.startTime ?? '',
+    programEndTime: primary?.endTime ?? '',
+    programStartAt: event.programStartAt ?? primary?.startAt ?? event.startAt ?? 0,
+    programEndAt: primary?.endAt ?? event.endAt ?? undefined,
+    checkInOpenAt: event.checkInOpenAt,
+    checkInCloseAt: event.checkInCloseAt,
+    checkInStatus: checkInEval.state,
+    scheduleVersion: event.scheduleVersion ?? 0,
+    scheduleUpdatedAt: event.scheduleUpdatedAt ?? 0,
+    programs: sessions.map((s: any) => ({
+      _id: s._id,
+      title: s.title,
+      programDate: s.programDate,
+      startTime: s.startTime,
+      endTime: s.endTime ?? '',
+      startAt: s.startAt,
+      endAt: s.endAt,
+    })),
+  };
+}
 
 export const listMyTickets = query({
   args: { sessionToken: v.string() },
@@ -22,9 +79,16 @@ export const listMyTickets = query({
             .query('attendance')
             .withIndex('by_ticket', (q) => q.eq('ticketId', t._id))
             .unique();
+          const schedule = await resolveAuthoritativeSchedule(ctx, event);
           const eventBannerUrl = event?.bannerStorageId
             ? await ctx.storage.getUrl(event.bannerStorageId)
             : event?.bannerUrl ?? null;
+          let regAnswers: Record<string, any> = {};
+          try {
+            regAnswers = reg?.answersJson ? JSON.parse(reg.answersJson) : {};
+          } catch {
+            regAnswers = {};
+          }
           return {
             _id: t._id,
             organizationName: 'HUVVAN CONNECT',
@@ -37,9 +101,9 @@ export const listMyTickets = query({
             paymentStatus: reg?.paymentStatus ?? 'not_required',
             entryFeeInr: reg?.feeSnapshotInr ?? 0,
             registrationCode: reg?.registrationCode ?? '',
-            studentId: user.username,
-            studentName: user.fullName,
-            institution: user.institution ?? '',
+            studentId: user.studentId ?? user.username.toUpperCase(),
+            studentName: regAnswers.participantName || user.fullName,
+            institution: regAnswers.participantCollege || user.institution || '',
             department: user.department ?? '',
             academicYear: user.academicYear ?? '',
             eventTitle: event?.title ?? '',
@@ -49,6 +113,7 @@ export const listMyTickets = query({
             eventStartDate: event?.startDate ?? (event?.startAt ? timestampToIstDateOnly(event.startAt) : ''),
             eventEndDate: event?.endDate ?? (event?.endAt ? timestampToIstDateOnly(event.endAt) : ''),
             eventStartAt: event?.startAt ?? 0,
+            ...schedule,
             checkedInAt: attendance?.checkedInAt ?? null,
           };
         })
@@ -71,6 +136,7 @@ export const listTicketsAdmin = query({
             .query('attendance')
             .withIndex('by_ticket', (q) => q.eq('ticketId', t._id))
             .unique();
+          const schedule = await resolveAuthoritativeSchedule(ctx, event);
           // Never expose raw tokenHash or student's private QR token in admin list
           return {
             _id: t._id,
@@ -82,6 +148,12 @@ export const listTicketsAdmin = query({
             studentName: student?.fullName ?? '',
             studentEmail: student?.email ?? '',
             eventTitle: event?.title ?? '',
+            primarySessionTitle: schedule.primarySessionTitle,
+            programDate: schedule.programDate,
+            programStartTime: schedule.programStartTime,
+            programEndTime: schedule.programEndTime,
+            checkInOpenAt: schedule.checkInOpenAt,
+            scheduleVersion: schedule.scheduleVersion,
             checkedInAt: attendance?.checkedInAt ?? null,
           };
         })
@@ -200,6 +272,134 @@ export const saveTicketSettings = mutation({
     else await ctx.db.insert('ticketSettings', payload);
     await writeAuditLog(ctx, user, 'TICKET_BRANDING_UPDATED', 'ticketSettings', 'global', 'Updated global ticket branding');
     return { ok: true };
+  },
+});
+
+/**
+ * Admin-only idempotent reconciliation for approved registrations that are
+ * eligible for a ticket (free OR payment verified) but do not yet have one.
+ * Never issues tickets for unpaid, rejected, or cancelled registrations.
+ */
+export const reconcileMissingTicketsAdmin = mutation({
+  args: { sessionToken: v.string() },
+  handler: async (ctx, args) => {
+    const { user } = await requireSession(ctx, args.sessionToken, ['admin']);
+    const approvedRegs = await ctx.db
+      .query('registrations')
+      .withIndex('by_status', (q) => q.eq('status', 'approved'))
+      .collect();
+
+    const issued: string[] = [];
+    for (const reg of approvedRegs) {
+      const eligible = reg.feeSnapshotInr === 0 || reg.paymentStatus === 'verified';
+      if (!eligible) continue;
+      const existing = await ctx.db
+        .query('tickets')
+        .withIndex('by_registration', (q) => q.eq('registrationId', reg._id))
+        .unique();
+      if (existing && existing.status === 'issued') continue;
+      const tkt = await issueTicketIdempotent(ctx, reg._id);
+      if (tkt?.ticketCode) issued.push(tkt.ticketCode);
+    }
+
+    if (issued.length > 0) {
+      await writeAuditLog(
+        ctx,
+        user,
+        'TICKETS_RECONCILED',
+        'tickets',
+        undefined,
+        `Reconciled ${issued.length} missing eligible ticket(s): ${issued.join(', ')}`
+      );
+    }
+
+    return { ok: true as const, issuedCount: issued.length, issued };
+  },
+});
+
+/**
+ * CLI-only internal migration for legacy Registration & Ticket IDs to compact
+ * continuous lifetime formats (`HC-R{YEAR}-{SEQ}` and `HC-T{YEAR}-{SEQ}`).
+ * Preserves `tokenHash`, `tokenNonce`, `tokenVersion`, `qrPayloadPreview`, and
+ * `CONVEX_TICKET_HMAC_SECRET` so all previously downloaded QR tickets remain valid.
+ */
+export const migrateLegacyIdsAndSyncCountersInternal = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const regRe = /^HC-R\d{4}-\d{2,}$/;
+    const tktRe = /^HC-T\d{4}-\d{2,}$/;
+
+    const regs = (await ctx.db.query('registrations').collect()).sort(
+      (a, b) => a.createdAt - b.createdAt
+    );
+    const tkts = (await ctx.db.query('tickets').collect()).sort(
+      (a, b) => a.issuedAt - b.issuedAt
+    );
+
+    const regMappings: Array<{ oldId: string; newId: string }> = [];
+    for (const r of regs) {
+      if (regRe.test(r.registrationCode)) continue;
+      const newCode = await nextLifetimeCode(ctx, 'R', r.createdAt);
+      await ctx.db.patch(r._id, {
+        registrationCode: newCode,
+        updatedAt: Date.now(),
+      });
+      regMappings.push({ oldId: r.registrationCode, newId: newCode });
+    }
+
+    const tktMappings: Array<{ oldId: string; newId: string }> = [];
+    for (const t of tkts) {
+      if (tktRe.test(t.ticketCode)) continue;
+      const newCode = await nextLifetimeCode(ctx, 'T', t.issuedAt);
+      await ctx.db.patch(t._id, {
+        ticketCode: newCode,
+        updatedAt: Date.now(),
+      });
+      tktMappings.push({ oldId: t.ticketCode, newId: newCode });
+    }
+
+    // Ensure `lifetime_student` exists and matches highest assigned Student ID sequence
+    const stuSeq = await ctx.db
+      .query('sequences')
+      .withIndex('by_name', (q) => q.eq('name', 'lifetime_student'))
+      .unique();
+    if (!stuSeq) {
+      const legacyStu = await ctx.db
+        .query('sequences')
+        .withIndex('by_name', (q) => q.eq('name', 'student_id_2026'))
+        .unique();
+      await ctx.db.insert('sequences', {
+        name: 'lifetime_student',
+        value: legacyStu?.value ?? 0,
+      });
+    }
+
+    if (regMappings.length > 0 || tktMappings.length > 0) {
+      await ctx.db.insert('auditLogs', {
+        actorEmail: 'authorized-cli-migration',
+        actorRole: 'admin',
+        action: 'LEGACY_REG_TICKET_IDS_MIGRATED',
+        entityType: 'sequences',
+        details: `Migrated ${regMappings.length} registration ID(s) and ${tktMappings.length} ticket ID(s) to continuous lifetime format.`,
+        createdAt: Date.now(),
+      });
+    }
+
+    const finalCounters: Record<string, number> = {};
+    for (const name of ['lifetime_student', 'lifetime_registration', 'lifetime_ticket']) {
+      const row = await ctx.db
+        .query('sequences')
+        .withIndex('by_name', (q) => q.eq('name', name))
+        .unique();
+      finalCounters[name] = row?.value ?? 0;
+    }
+
+    return {
+      ok: true as const,
+      regMappings,
+      tktMappings,
+      finalCounters,
+    };
   },
 });
 

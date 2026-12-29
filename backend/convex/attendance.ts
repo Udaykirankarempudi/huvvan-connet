@@ -37,6 +37,16 @@ export const listHostAssignedEvents = query({
           .collect();
         const eligibleCount = issuedTickets.length;
         const checkedInCount = records.length;
+        const checkInEval = evaluateAutomaticCheckInState(event, Date.now());
+        const sessions = (
+          await ctx.db
+            .query('eventPrograms')
+            .withIndex('by_event', (q) => q.eq('eventId', event._id))
+            .collect()
+        )
+          .filter((p) => !p.deletedAt && p.status === 'active')
+          .sort((a, b) => a.startAt - b.startAt);
+        const primary = sessions[0];
         return {
           _id: event._id,
           eventCode: event.eventCode,
@@ -47,8 +57,18 @@ export const listHostAssignedEvents = query({
           venue: event.venue,
           mode: event.mode,
           status: event.status,
+          checkInMode: event.checkInMode,
+          programStartAt: event.programStartAt,
+          programDate: primary?.programDate ?? event.startDate ?? timestampToIstDateOnly(event.startAt),
+          programStartTime: primary?.startTime ?? '',
+          programEndTime: primary?.endTime ?? '',
+          primarySessionTitle: primary?.title ?? '',
+          scheduleVersion: event.scheduleVersion ?? 0,
           checkInOpenAt: event.checkInOpenAt,
           checkInCloseAt: event.checkInCloseAt,
+          checkInStatus: checkInEval.state,
+          checkInAllowed: checkInEval.allowed,
+          checkInMessage: checkInEval.message,
           eligibleCount,
           checkedInCount,
           remainingCount: Math.max(0, eligibleCount - checkedInCount),
@@ -173,6 +193,27 @@ export const scanAndCheckIn = mutation({
     }
 
     const student = await ctx.db.get(ticket.userId);
+    const sessions = (
+      await ctx.db
+        .query('eventPrograms')
+        .withIndex('by_event', (q) => q.eq('eventId', event._id))
+        .collect()
+    )
+      .filter((p) => !p.deletedAt && p.status === 'active')
+      .sort((a, b) => a.startAt - b.startAt);
+    const primary = sessions[0];
+    const scheduleInfo = {
+      primarySessionTitle: primary?.title ?? '',
+      programDate: primary?.programDate ?? event.startDate ?? timestampToIstDateOnly(event.startAt),
+      programStartTime: primary?.startTime ?? '',
+      programEndTime: primary?.endTime ?? '',
+      programStartAt: event.programStartAt ?? primary?.startAt ?? event.startAt,
+      programEndAt: primary?.endAt ?? event.endAt,
+      checkInOpenAt: event.checkInOpenAt,
+      checkInCloseAt: event.checkInCloseAt,
+      checkInStatus: checkInEval.state,
+      scheduleVersion: event.scheduleVersion ?? 0,
+    };
     const existingAttendance = await ctx.db
       .query('attendance')
       .withIndex('by_ticket', (q) => q.eq('ticketId', ticket._id))
@@ -183,8 +224,14 @@ export const scanAndCheckIn = mutation({
         result: 'ALREADY_CHECKED_IN',
         message: 'Participant has already checked in.',
         ticketCode: ticket.ticketCode,
+        registrationCode: reg?.registrationCode ?? '',
+        eventTitle: event.title,
         studentName: student?.fullName ?? 'Participant',
+        studentId: student?.studentId ?? student?.username?.toUpperCase() ?? '',
+        institution: student?.institution ?? '',
+        paymentStatus: reg?.paymentStatus ?? 'not_required',
         checkedInAt: existingAttendance.checkedInAt,
+        ...scheduleInfo,
       };
     }
 
@@ -213,9 +260,14 @@ export const scanAndCheckIn = mutation({
       result: 'VALID_TICKET',
       message: 'Check-in confirmed!',
       ticketCode: ticket.ticketCode,
+      registrationCode: reg?.registrationCode ?? '',
+      eventTitle: event.title,
       studentName: student?.fullName ?? 'Participant',
+      studentId: student?.studentId ?? student?.username?.toUpperCase() ?? '',
       institution: student?.institution ?? '',
+      paymentStatus: reg?.paymentStatus ?? 'not_required',
       checkedInAt: now,
+      ...scheduleInfo,
     };
   },
 });
@@ -249,6 +301,15 @@ export const adminCorrectAttendance = mutation({
         correctionReason: args.reason.trim(),
         correctedBy: user._id,
         correctedAt: now,
+      });
+      const event = await ctx.db.get(ticket.eventId);
+      await ctx.db.insert('notifications', {
+        userId: ticket.userId,
+        title: 'Attendance Checked In',
+        message: `Your attendance has been recorded for ${event?.title ?? 'Event'} (Ticket ${ticket.ticketCode}).`,
+        category: 'attendance',
+        read: false,
+        createdAt: now,
       });
     } else if (!args.present && existing) {
       await ctx.db.delete(existing._id);

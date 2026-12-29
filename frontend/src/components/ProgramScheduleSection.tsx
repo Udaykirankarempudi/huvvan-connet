@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { Clock, Pencil, Plus, Trash2, Calendar } from 'lucide-react';
+import { Clock, Pencil, Plus, Trash2, Calendar, AlertTriangle } from 'lucide-react';
 import { api } from '../lib/api';
 import type { Id } from '../../../backend/convex/_generated/dataModel';
-import { formatDateOnlyDDMMYYYY, formatDateTime } from '../lib/format';
+import { formatDateOnlyDDMMYYYY, formatDateTime, formatTime12hIst } from '../lib/format';
 import { StatusBadge } from './StatusBadge';
 
 interface ProgramScheduleSectionProps {
@@ -14,6 +14,8 @@ interface ProgramScheduleSectionProps {
   checkInOpenAt?: number;
   checkInCloseAt?: number;
   programStartAt?: number;
+  registeredCount?: number;
+  scheduleVersion?: number;
   readOnly?: boolean;
   onChanged?: (message: string) => void;
 }
@@ -26,6 +28,8 @@ export const ProgramScheduleSection: React.FC<ProgramScheduleSectionProps> = ({
   checkInOpenAt,
   checkInCloseAt,
   programStartAt,
+  registeredCount = 0,
+  scheduleVersion = 0,
   readOnly = false,
   onChanged,
 }) => {
@@ -42,6 +46,7 @@ export const ProgramScheduleSection: React.FC<ProgramScheduleSectionProps> = ({
   const [description, setDescription] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmPending, setConfirmPending] = useState(false);
 
   const resetForm = () => {
     setEditingId(null);
@@ -51,15 +56,15 @@ export const ProgramScheduleSection: React.FC<ProgramScheduleSectionProps> = ({
     setEndTime('');
     setDescription('');
     setError(null);
+    setConfirmPending(false);
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const performSave = async () => {
     setError(null);
     setSaving(true);
     try {
       if (editingId) {
-        await updateProgram({
+        const res = (await updateProgram({
           sessionToken,
           programId: editingId,
           title,
@@ -67,10 +72,18 @@ export const ProgramScheduleSection: React.FC<ProgramScheduleSectionProps> = ({
           startTime,
           endTime: endTime || undefined,
           description: description || undefined,
-        });
-        onChanged?.('Program session updated and automatic check-in recalculated.');
+        })) as any;
+        if (res && res.changed === false) {
+          onChanged?.('No schedule changes detected.');
+        } else if (res && res.timingChanged === false) {
+          onChanged?.('Session details updated.');
+        } else {
+          onChanged?.(
+            `Schedule updated (v${res?.scheduleVersion ?? scheduleVersion + 1}). Check-in recalculated, tickets synced, and notifications sent.`
+          );
+        }
       } else {
-        await addProgram({
+        const res = (await addProgram({
           sessionToken,
           eventId,
           title,
@@ -78,15 +91,45 @@ export const ProgramScheduleSection: React.FC<ProgramScheduleSectionProps> = ({
           startTime,
           endTime: endTime || undefined,
           description: description || undefined,
-        });
-        onChanged?.('Program session added and automatic check-in recalculated.');
+        })) as any;
+        onChanged?.(
+          `Program session added (v${res?.scheduleVersion ?? scheduleVersion + 1}). Automatic check-in and reminders updated.`
+        );
       }
       resetForm();
     } catch (err: any) {
       setError(err?.message ?? 'Failed to save program session.');
     } finally {
       setSaving(false);
+      setConfirmPending(false);
     }
+  };
+
+  const handleSubmit = async (e?: React.FormEvent | React.MouseEvent) => {
+    e?.preventDefault();
+    e?.stopPropagation();
+    setError(null);
+    if (title.trim().length < 2) {
+      setError('Session name must be at least 2 characters.');
+      return;
+    }
+    if (!programDate) {
+      setError('A valid Program Date is required.');
+      return;
+    }
+    if (!startTime) {
+      setError('Start Time (IST) is required.');
+      return;
+    }
+    if (endTime && startTime && endTime <= startTime) {
+      setError('Program End Time must be later than Program Start Time.');
+      return;
+    }
+    if (editingId && registeredCount > 0 && !confirmPending) {
+      setConfirmPending(true);
+      return;
+    }
+    await performSave();
   };
 
   const handleRemove = async (programId: Id<'eventPrograms'>) => {
@@ -130,7 +173,13 @@ export const ProgramScheduleSection: React.FC<ProgramScheduleSectionProps> = ({
         </div>
         <StatusBadge
           status={hasSchedule ? 'published' : 'pending'}
-          label={hasSchedule ? 'Schedule Configured' : 'Pending Program Schedule'}
+          label={
+            hasSchedule
+              ? scheduleVersion > 0
+                ? `Schedule v${scheduleVersion}`
+                : 'Schedule Configured'
+              : 'Pending Program Schedule'
+          }
         />
       </div>
 
@@ -174,8 +223,8 @@ export const ProgramScheduleSection: React.FC<ProgramScheduleSectionProps> = ({
                   {p.status === 'cancelled' && <StatusBadge status="cancelled" />}
                 </p>
                 <p className="text-[11px] text-[#747895] mt-0.5">
-                  {formatDateOnlyDDMMYYYY(p.programDate)} • {p.startTime}
-                  {p.endTime ? ` – ${p.endTime}` : ''} IST
+                  {formatDateOnlyDDMMYYYY(p.programDate)} • {formatTime12hIst(p.startTime)}
+                  {p.endTime ? ` – ${formatTime12hIst(p.endTime)}` : ''}
                 </p>
                 {p.description && <p className="text-[11px] text-[#747895] mt-0.5">{p.description}</p>}
               </div>
@@ -207,7 +256,18 @@ export const ProgramScheduleSection: React.FC<ProgramScheduleSectionProps> = ({
       </div>
 
       {!readOnly && (
-        <form onSubmit={handleSubmit} className="rounded-lg border border-[#E8E8F5] bg-white p-3 space-y-2.5">
+        <div
+          role="group"
+          aria-label={editingId ? 'Edit Program Session' : 'Add Program Session'}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && (e.target as HTMLElement).tagName === 'INPUT') {
+              e.preventDefault();
+              e.stopPropagation();
+              void handleSubmit();
+            }
+          }}
+          className="rounded-lg border border-[#E8E8F5] bg-white p-3 space-y-2.5"
+        >
           <p className="text-xs font-bold text-[#171936]">
             {editingId ? 'Edit Program Session' : 'Add Program Session'}
           </p>
@@ -248,7 +308,18 @@ export const ProgramScheduleSection: React.FC<ProgramScheduleSectionProps> = ({
                 />
               </div>
               <div>
-                <label className="hc-label">End Time (opt.)</label>
+                <div className="flex items-center justify-between gap-1">
+                  <label className="hc-label">End Time (opt.)</label>
+                  {endTime && (
+                    <button
+                      type="button"
+                      onClick={() => setEndTime('')}
+                      className="text-[10px] font-semibold text-[#7047F5] hover:underline cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
                 <input
                   type="time"
                   className="hc-input text-xs py-2"
@@ -268,17 +339,50 @@ export const ProgramScheduleSection: React.FC<ProgramScheduleSectionProps> = ({
             </div>
           </div>
           {error && <p className="text-[11px] font-medium text-red-600">{error}</p>}
+          {confirmPending && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-[11px] text-amber-900 space-y-2">
+              <p className="font-semibold flex items-center gap-1.5">
+                <AlertTriangle className="h-3.5 w-3.5 text-amber-600 shrink-0" />
+                This update affects {registeredCount} registered Student(s).
+              </p>
+              <p>
+                Saving will recalculate check-in opening time, update digital tickets automatically, reschedule reminders, and send notifications to affected Students and assigned Hosts. Existing QR codes remain valid.
+              </p>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmPending(false)}
+                  className="hc-btn-secondary text-[11px] py-1 px-2.5 min-h-[1.75rem]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void performSave()}
+                  className="hc-btn-primary text-[11px] py-1 px-2.5 min-h-[1.75rem]"
+                >
+                  Confirm &amp; Update Schedule
+                </button>
+              </div>
+            </div>
+          )}
           <div className="flex justify-end gap-2">
             {editingId && (
               <button type="button" onClick={resetForm} className="hc-btn-secondary text-[11px] py-1.5 px-3 min-h-[2rem]">
                 Cancel Edit
               </button>
             )}
-            <button type="submit" disabled={saving} className="hc-btn-primary text-[11px] py-1.5 px-3 min-h-[2rem]">
+            <button
+              type="button"
+              onClick={(e) => void handleSubmit(e)}
+              disabled={saving || confirmPending}
+              className="hc-btn-primary text-[11px] py-1.5 px-3 min-h-[2rem]"
+            >
               <Plus className="h-3.5 w-3.5" /> {editingId ? 'Save Session' : 'Add Session'}
             </button>
           </div>
-        </form>
+        </div>
       )}
     </div>
   );

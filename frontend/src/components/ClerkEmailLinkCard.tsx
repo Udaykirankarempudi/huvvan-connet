@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { useMutation, useQuery } from 'convex/react';
+import { useAction, useConvexAuth, useQuery } from 'convex/react';
 import { useUser } from '@clerk/react';
 import { useSignIn, useSignUp } from '@clerk/react/legacy';
 import { AlertCircle, CheckCircle2, Loader2, MailCheck, ShieldCheck } from 'lucide-react';
@@ -9,15 +9,20 @@ import { StatusBadge } from './StatusBadge';
 
 interface ClerkEmailLinkCardProps {
   sessionToken: string;
+  hideConnectedBanner?: boolean;
 }
 
-const ClerkEmailLinkInner: React.FC<ClerkEmailLinkCardProps> = ({ sessionToken }) => {
+const ClerkEmailLinkInner: React.FC<ClerkEmailLinkCardProps> = ({
+  sessionToken,
+  hideConnectedBanner = false,
+}) => {
   const { isLoaded: userLoaded, isSignedIn, user } = useUser();
+  const { isAuthenticated: convexAuthReady } = useConvexAuth();
   const { isLoaded: signInLoaded, signIn, setActive } = useSignIn();
   const { isLoaded: signUpLoaded, signUp, setActive: setSignUpActive } = useSignUp();
 
   const access = useQuery(api.authOrchestrator.resolveCurrentAccess, { sessionToken }) as any;
-  const linkMutation = useMutation(api.authOrchestrator.linkMyVerifiedClerkIdentity);
+  const linkMutation = useAction(api.clerkActions.linkMyVerifiedClerkIdentityAction);
 
   const [email, setEmail] = useState('');
   const [currentPassword, setCurrentPassword] = useState('');
@@ -36,15 +41,18 @@ const ClerkEmailLinkInner: React.FC<ClerkEmailLinkCardProps> = ({ sessionToken }
     return () => clearTimeout(t);
   }, [cooldown]);
 
-  // Complete backend linking once Clerk JWT session becomes active
+  // Complete backend linking ONLY once BOTH Clerk session AND Convex JWT auth are ready
   useEffect(() => {
-    if (!pendingLink || !isSignedIn || !currentPassword) return;
+    if (!pendingLink || !isSignedIn || !convexAuthReady || !currentPassword) return;
     let active = true;
     (async () => {
       setBusy(true);
       setError(null);
       try {
-        const res = await linkMutation({ sessionToken, currentPassword });
+        const res = await linkMutation({
+          sessionToken,
+          currentPassword,
+        });
         if (!active) return;
         if (res.ok) {
           setSuccess(res.message);
@@ -67,7 +75,7 @@ const ClerkEmailLinkInner: React.FC<ClerkEmailLinkCardProps> = ({ sessionToken }
     return () => {
       active = false;
     };
-  }, [pendingLink, isSignedIn, currentPassword, linkMutation, sessionToken]);
+  }, [pendingLink, isSignedIn, convexAuthReady, currentPassword, linkMutation, sessionToken]);
 
   const sendOtp = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -86,7 +94,7 @@ const ClerkEmailLinkInner: React.FC<ClerkEmailLinkCardProps> = ({ sessionToken }
         (f: any) => f.strategy === 'email_code'
       ) as any;
       if (!factor?.emailAddressId) {
-        setError('Email OTP is not enabled for this Clerk instance.');
+        setError('Email verification is temporarily unavailable. Please try again.');
         return;
       }
       await signIn.prepareFirstFactor({
@@ -134,7 +142,15 @@ const ClerkEmailLinkInner: React.FC<ClerkEmailLinkCardProps> = ({ sessionToken }
           await setSignUpActive({ session: res.createdSessionId });
           setPendingLink(true);
         } else {
-          setError('OTP verification incomplete. Please try again.');
+          const missing = Array.isArray(res.missingFields) ? res.missingFields : [];
+          setError(
+            missing.includes('password')
+              ? 'Email verified. Set a password to finish account setup.'
+              : missing.includes('protect_check')
+              ? 'Security verification could not be completed. Please try again.'
+              : `Verification status: ${res.status}. Please try again.`
+          );
+          setBusy(false);
         }
       } else {
         const res = await signIn.attemptFirstFactor({ strategy: 'email_code', code: code.trim() });
@@ -142,7 +158,12 @@ const ClerkEmailLinkInner: React.FC<ClerkEmailLinkCardProps> = ({ sessionToken }
           await setActive({ session: res.createdSessionId });
           setPendingLink(true);
         } else {
-          setError('OTP verification incomplete. Please try again.');
+          setError(
+            res.status === 'needs_second_factor' || res.status === 'needs_client_trust'
+              ? 'Additional verification required for this account.'
+              : `Verification status: ${res.status}. Please try again.`
+          );
+          setBusy(false);
         }
       }
     } catch (err: any) {
@@ -159,7 +180,7 @@ const ClerkEmailLinkInner: React.FC<ClerkEmailLinkCardProps> = ({ sessionToken }
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
           <h3 className="font-display text-base font-bold text-[#171936] flex items-center gap-2">
-            <MailCheck className="h-4.5 w-4.5 text-[#7047F5]" /> Connect Email Authentication (Clerk OTP)
+            <MailCheck className="h-4.5 w-4.5 text-[#7047F5]" /> Connect Email Authentication
           </h3>
           <p className="text-xs text-[#747895] mt-0.5">
             Link a real email address directly from the website. Both username/password and Email OTP will open this same account.
@@ -171,11 +192,11 @@ const ClerkEmailLinkInner: React.FC<ClerkEmailLinkCardProps> = ({ sessionToken }
         />
       </div>
 
-      {isLinked && (
+      {isLinked && !hideConnectedBanner && (
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-800 flex items-center gap-2">
           <ShieldCheck className="h-4 w-4 shrink-0" />
           <span>
-            Verified Email Connected: <strong>{currentEmail}</strong>. You can now sign in at <code>/login.html</code> using Email OTP or keep using your username and password.
+            Verified Email Connected: <strong>{currentEmail}</strong>. You can now sign in using Email OTP on your role login page (<code>/admin/login/</code> or <code>/host/login/</code>) or keep using your username and password.
           </span>
         </div>
       )}
@@ -237,7 +258,7 @@ const ClerkEmailLinkInner: React.FC<ClerkEmailLinkCardProps> = ({ sessionToken }
                 }}
                 className="hc-btn-secondary text-xs py-2 px-4"
               >
-                Link Current Clerk Email ({user.primaryEmailAddress.emailAddress})
+                Link Verified Email ({user.primaryEmailAddress.emailAddress})
               </button>
             )}
           </div>
@@ -296,18 +317,22 @@ const ClerkEmailLinkInner: React.FC<ClerkEmailLinkCardProps> = ({ sessionToken }
           </div>
         </form>
       )}
+          <div id="clerk-captcha" />
     </div>
   );
 };
 
-export const ClerkEmailLinkCard: React.FC<ClerkEmailLinkCardProps> = ({ sessionToken }) => {
+export const ClerkEmailLinkCard: React.FC<ClerkEmailLinkCardProps> = ({
+  sessionToken,
+  hideConnectedBanner = false,
+}) => {
   if (!isClerkConfigured) {
     return (
       <div className="hc-card p-6 max-w-3xl text-xs text-[#747895]">
-        Clerk Email OTP is not configured in this environment. Username &amp; password authentication remains active.
+        Email OTP is not configured in this environment. Username &amp; password authentication remains active.
       </div>
     );
   }
-  return <ClerkEmailLinkInner sessionToken={sessionToken} />;
+  return <ClerkEmailLinkInner sessionToken={sessionToken} hideConnectedBanner={hideConnectedBanner} />;
 };
 

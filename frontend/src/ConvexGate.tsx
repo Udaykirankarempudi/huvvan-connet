@@ -22,7 +22,10 @@ export const isClerkConfigured = Boolean(
  * - When not yet configured, falls back cleanly to ConvexProvider so existing
  *   working admin/dev sessions remain operational without fabricating credentials.
  */
-export const ConvexGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+export const ConvexGate: React.FC<{ children: React.ReactNode; requireClerk?: boolean }> = ({
+  children,
+  requireClerk = true,
+}) => {
   if (!isConvexConfigured || !convexClient) {
     return (
       <div className="min-h-screen bg-[#F7F7FF] hc-grid-bg flex flex-col items-center justify-center p-6">
@@ -66,8 +69,8 @@ export const ConvexGate: React.FC<{ children: React.ReactNode }> = ({ children }
             <a href="/" className="hc-btn-secondary">
               Public Home
             </a>
-            <a href="/login.html" className="hc-btn-secondary">
-              Login Route
+            <a href="/student/login/" className="hc-btn-secondary">
+              Student Login
             </a>
             <a href="/signup.html" className="hc-btn-secondary">
               Signup Route
@@ -78,14 +81,19 @@ export const ConvexGate: React.FC<{ children: React.ReactNode }> = ({ children }
     );
   }
 
-  if (isClerkConfigured && clerkPublishableKey) {
+  if (requireClerk && isClerkConfigured && clerkPublishableKey) {
     return (
-      <ClerkProvider publishableKey={clerkPublishableKey} afterSignOutUrl="/login.html">
+      <ClerkProvider publishableKey={clerkPublishableKey} afterSignOutUrl="/">
         <ConvexProviderWithClerk client={convexClient} useAuth={useAuth}>
           {children}
         </ConvexProviderWithClerk>
       </ClerkProvider>
     );
+  }
+
+  // Password-only Student auth routes skip Clerk initialization completely
+  if (!requireClerk) {
+    return <ConvexProvider client={convexClient}>{children}</ConvexProvider>;
   }
 
   // Production fails closed when Clerk publishable key is missing

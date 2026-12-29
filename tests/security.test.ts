@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   PASSWORD_ALGO_PBKDF2_V1,
+  PASSWORD_ALGO_PBKDF2_V2,
   assertHasPermission,
   constantTimeEqual,
   deriveOpaqueTicketToken,
@@ -66,11 +67,16 @@ describe('HUVVAN CONNECT Security & Auth Primitives', () => {
 
   it('hashes and verifies passwords with explicit algorithm & version metadata', async () => {
     const { hash, salt, algorithm, version } = await hashPassword('StrongPass123');
-    expect(algorithm).toBe(PASSWORD_ALGO_PBKDF2_V1);
-    expect(version).toBe(1);
+    expect(algorithm).toBe(PASSWORD_ALGO_PBKDF2_V2);
+    expect(version).toBe(2);
     expect(hash).not.toContain('StrongPass123');
-    expect(await verifyPassword('StrongPass123', salt, hash)).toBe(true);
-    expect(await verifyPassword('WrongPass123', salt, hash)).toBe(false);
+    expect(await verifyPassword('StrongPass123', salt, hash, algorithm)).toBe(true);
+    expect(await verifyPassword('WrongPass123', salt, hash, algorithm)).toBe(false);
+
+    // Confirm backward compatibility with existing v1 hashes
+    const legacy = await hashPassword('StrongPass123', undefined, PASSWORD_ALGO_PBKDF2_V1);
+    expect(legacy.algorithm).toBe(PASSWORD_ALGO_PBKDF2_V1);
+    expect(await verifyPassword('StrongPass123', legacy.salt, legacy.hash)).toBe(true);
   });
 
   it('validates password strength rules', () => {

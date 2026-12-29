@@ -22,13 +22,13 @@ export const QrCodeDisplay: React.FC<QrCodeDisplayProps> = ({
   useEffect(() => {
     let active = true;
     QRCode.toDataURL(value, {
-      width: size,
-      margin: 2,
+      width: Math.max(size * 2, 360),
+      margin: 4,
       color: {
-        dark: '#17145C',
+        dark: '#000000',
         light: '#FFFFFF',
       },
-      errorCorrectionLevel: 'M',
+      errorCorrectionLevel: 'Q',
     })
       .then((url) => {
         if (!active) return;

@@ -4,7 +4,11 @@ import type { Id } from '../_generated/dataModel';
 export type Role = 'student' | 'admin' | 'host';
 
 export const PASSWORD_ALGO_PBKDF2_V1 = 'pbkdf2-sha256:v1';
+export const PASSWORD_ALGO_PBKDF2_V2 = 'pbkdf2-sha256:v2';
 export const PASSWORD_ALGO_SCRYPT_V2 = 'scrypt:v2';
+
+export const PBKDF2_ITERATIONS_V1 = 100000;
+export const PBKDF2_ITERATIONS_V2 = 310000;
 
 export const SESSION_ABSOLUTE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 export const SESSION_IDLE_MS = 12 * 60 * 60 * 1000; // 12 hours
@@ -63,13 +67,18 @@ export function validatePasswordStrength(password: string): void {
   }
 }
 
-// Legacy-compatible PBKDF2-SHA256 hashing (100k iterations, Web Crypto native)
-// Paired with explicit `passwordAlgo` & `passwordVersion` metadata for scrypt migration.
+// PBKDF2-SHA256 hashing via Web Crypto native API.
+// Defaults to v2 (310k iterations) for new hashes while supporting v1 (100k)
+// transparently during verification for zero-downtime upgrade on login.
 export async function hashPassword(
   password: string,
-  salt?: string
+  salt?: string,
+  algorithm: string = PASSWORD_ALGO_PBKDF2_V2
 ): Promise<{ hash: string; salt: string; algorithm: string; version: number }> {
   const actualSalt = salt ?? randomHex(16);
+  const isV1 = algorithm === PASSWORD_ALGO_PBKDF2_V1;
+  const iterations = isV1 ? PBKDF2_ITERATIONS_V1 : PBKDF2_ITERATIONS_V2;
+  const version = isV1 ? 1 : 2;
   const keyMaterial = await crypto.subtle.importKey(
     'raw',
     new TextEncoder().encode(password),
@@ -81,7 +90,7 @@ export async function hashPassword(
     {
       name: 'PBKDF2',
       salt: new TextEncoder().encode(`hc-v2:${actualSalt}`),
-      iterations: 100000,
+      iterations,
       hash: 'SHA-256',
     },
     keyMaterial,
@@ -90,17 +99,22 @@ export async function hashPassword(
   return {
     hash: bytesToHex(new Uint8Array(bits)),
     salt: actualSalt,
-    algorithm: PASSWORD_ALGO_PBKDF2_V1,
-    version: 1,
+    algorithm: isV1 ? PASSWORD_ALGO_PBKDF2_V1 : PASSWORD_ALGO_PBKDF2_V2,
+    version,
   };
 }
 
 export async function verifyPassword(
   password: string,
   salt: string,
-  expectedHash: string
+  expectedHash: string,
+  algorithm?: string
 ): Promise<boolean> {
-  const { hash } = await hashPassword(password, salt);
+  // Check declared algorithm first; fall back to v1 when unset (legacy records).
+  const declared = algorithm === PASSWORD_ALGO_PBKDF2_V2
+    ? PASSWORD_ALGO_PBKDF2_V2
+    : PASSWORD_ALGO_PBKDF2_V1;
+  const { hash } = await hashPassword(password, salt, declared);
   return constantTimeEqual(hash, expectedHash);
 }
 
@@ -256,6 +270,138 @@ export async function nextSequenceCode(
   }
   const year = new Date().getUTCFullYear();
   return `${prefix}-${year}-${String(nextVal).padStart(4, '0')}`;
+}
+
+export function getIstYear(timestampMs = Date.now()): number {
+  return new Date(timestampMs + 5.5 * 60 * 60 * 1000).getUTCFullYear();
+}
+
+export function formatLifetimeId(kind: 'S' | 'R' | 'T', year: number, seq: number): string {
+  return `HC-${kind}${year}-${String(seq).padStart(2, '0')}`;
+}
+
+const LIFETIME_COUNTER_NAME: Record<'S' | 'R' | 'T', string> = {
+  S: 'lifetime_student',
+  R: 'lifetime_registration',
+  T: 'lifetime_ticket',
+};
+
+/**
+ * Generates dynamic IST-year IDs with permanent, continuously increasing
+ * global lifetime sequence counters that NEVER reset on year boundaries:
+ * - Student:      HC-S{YEAR}-{SEQUENCE} (counter: `lifetime_student`)
+ * - Registration: HC-R{YEAR}-{SEQUENCE} (counter: `lifetime_registration`)
+ * - Ticket:       HC-T{YEAR}-{SEQUENCE} (counter: `lifetime_ticket`)
+ */
+export async function nextLifetimeCode(
+  ctx: MutationCtx,
+  kind: 'S' | 'R' | 'T',
+  timestampMs = Date.now()
+): Promise<string> {
+  const istYear = getIstYear(timestampMs);
+  const seqKey = LIFETIME_COUNTER_NAME[kind];
+  const existing = await ctx.db
+    .query('sequences')
+    .withIndex('by_name', (q) => q.eq('name', seqKey))
+    .unique();
+
+  let baseVal = existing?.value ?? 0;
+  // One-time seamless carry-over from prior `student_id_2026` counter so Student IDs never collide
+  if (!existing && kind === 'S') {
+    const legacy = await ctx.db
+      .query('sequences')
+      .withIndex('by_name', (q) => q.eq('name', 'student_id_2026'))
+      .unique();
+    if (legacy) baseVal = legacy.value;
+  }
+
+  const nextVal = baseVal + 1;
+  if (existing) {
+    await ctx.db.patch(existing._id, { value: nextVal });
+  } else {
+    await ctx.db.insert('sequences', { name: seqKey, value: nextVal });
+  }
+  return formatLifetimeId(kind, istYear, nextVal);
+}
+
+/**
+ * Generates permanent public Student IDs in format `HC-S{IST_YEAR}-{SEQ}`.
+ * Delegates to the global lifetime counter (no annual reset).
+ */
+export async function nextStudentId(ctx: MutationCtx, timestampMs = Date.now()): Promise<string> {
+  return nextLifetimeCode(ctx, 'S', timestampMs);
+}
+
+export type EventCategory = 'Hackathon' | 'Workshop' | 'Innovation' | 'Summit' | 'Competition';
+
+export const EVENT_CATEGORY_CODES: Record<EventCategory, string> = {
+  Hackathon: 'HK',
+  Workshop: 'WS',
+  Innovation: 'IV',
+  Summit: 'SM',
+  Competition: 'CP',
+};
+
+export function getEventCategoryCode(category: EventCategory): string {
+  const code = EVENT_CATEGORY_CODES[category];
+  if (!code) {
+    throw new Error(`Unsupported event category: ${String(category)}`);
+  }
+  return code;
+}
+
+export function formatEventId(category: EventCategory, year: number, seq: number): string {
+  return `HC-${getEventCategoryCode(category)}${year}-${String(seq).padStart(2, '0')}`;
+}
+
+export function getEventCategoryCounterName(category: EventCategory): string {
+  return `event_cat_${getEventCategoryCode(category).toLowerCase()}`;
+}
+
+/**
+ * Generates dynamic, category-based Event IDs in format:
+ *   HC-{CATEGORY_CODE}{IST_YEAR}-{SEQUENCE}
+ *
+ * - Uses independent permanent counters per category in `sequences`.
+ * - Starts at 01 when no previous sequence exists for that category.
+ * - Never resets across calendar year transitions (IST).
+ * - Never reuses IDs when events are deleted, cancelled, or archived.
+ * - Expands naturally beyond 99 (e.g., 100, 101, ...).
+ * - Allocated atomically inside Convex mutations (conflict-free under concurrency).
+ */
+export async function nextEventCode(
+  ctx: MutationCtx,
+  category: EventCategory,
+  timestampMs = Date.now()
+): Promise<string> {
+  const istYear = getIstYear(timestampMs);
+  const seqKey = getEventCategoryCounterName(category);
+  const existing = await ctx.db
+    .query('sequences')
+    .withIndex('by_name', (q) => q.eq('name', seqKey))
+    .unique();
+
+  let nextVal = (existing?.value ?? 0) + 1;
+  let candidate = formatEventId(category, istYear, nextVal);
+
+  // Defensive collision guard: never allocate an Event ID already stored in `events`
+  while (
+    await ctx.db
+      .query('events')
+      .withIndex('by_event_code', (q) => q.eq('eventCode', candidate))
+      .unique()
+  ) {
+    nextVal += 1;
+    candidate = formatEventId(category, istYear, nextVal);
+  }
+
+  if (existing) {
+    await ctx.db.patch(existing._id, { value: nextVal });
+  } else {
+    await ctx.db.insert('sequences', { name: seqKey, value: nextVal });
+  }
+
+  return candidate;
 }
 
 export async function writeAuditLog(
