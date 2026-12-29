@@ -1,5 +1,5 @@
 import { internalMutation, mutation, query } from './_generated/server';
-import { v } from 'convex/values';
+import { ConvexError, v } from 'convex/values';
 import {
   assertLegacyAuthAllowed,
   hashPassword,
@@ -188,7 +188,7 @@ export const loginWithNamePassword = mutation({
     assertLegacyAuthAllowed();
     const cleanName = normalizeName(args.name);
     if (!cleanName || !args.password) {
-      throw new Error('Name and password are required.');
+      throw new ConvexError('Name and password are required.');
     }
 
     const nameKey = toNameKey(cleanName);
@@ -202,13 +202,13 @@ export const loginWithNamePassword = mutation({
     );
 
     if (!user) {
-      throw new Error('Invalid name or password.');
+      throw new ConvexError('Invalid name or password.');
     }
 
     const now = Date.now();
     if (user.lockedUntil && user.lockedUntil > now) {
       const minsLeft = Math.ceil((user.lockedUntil - now) / 60000);
-      throw new Error(`Too many failed login attempts. Try again in ${minsLeft} minute(s).`);
+      throw new ConvexError(`Too many failed login attempts. Try again in ${minsLeft} minute(s).`);
     }
 
     const valid = await verifyPassword(
@@ -234,18 +234,18 @@ export const loginWithNamePassword = mutation({
         details: `Failed name/password login attempt #${nextAttempts}`,
         createdAt: now,
       });
-      throw new Error('Invalid name or password.');
+      throw new ConvexError('Invalid name or password.');
     }
 
     // Check exact account status messages AFTER verifying password (prevents enumeration!)
     if (user.approvalStatus === 'pending' || user.status === 'pending_verification') {
-      throw new Error('Your account is awaiting administrator approval.');
+      throw new ConvexError('Your account is awaiting administrator approval.');
     }
     if (user.approvalStatus === 'rejected') {
-      throw new Error('Your account request has been rejected. Please contact the administrator.');
+      throw new ConvexError('Your account request has been rejected. Please contact the administrator.');
     }
     if (user.status === 'suspended') {
-      throw new Error('Your account has been disabled. Please contact the administrator.');
+      throw new ConvexError('Your account has been disabled. Please contact the administrator.');
     }
 
     await ctx.db.patch(user._id, {

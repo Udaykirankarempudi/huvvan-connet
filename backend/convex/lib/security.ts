@@ -1,5 +1,6 @@
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import type { Id } from '../_generated/dataModel';
+import { ConvexError } from 'convex/values';
 
 export type Role = 'student' | 'admin' | 'host';
 
@@ -511,8 +512,8 @@ export function isLegacyAuthAllowed(): boolean {
 
 export function assertLegacyAuthAllowed(): void {
   if (!isLegacyAuthAllowed()) {
-    throw new Error(
-      'Legacy password authentication is disabled by server policy. Please sign in with Clerk Email OTP.'
+    throw new ConvexError(
+      'Username and password sign-in is currently unavailable. Please sign in with Email OTP or contact your administrator.'
     );
   }
 }

@@ -174,7 +174,7 @@ describe('Workspace Registry & Intelligent Route Resolver', () => {
       delete process.env.APP_ENV;
       delete process.env.ALLOW_LEGACY_AUTH;
       expect(isLegacyAuthAllowed()).toBe(false);
-      expect(() => assertLegacyAuthAllowed()).toThrow(/disabled by server policy/i);
+      expect(() => assertLegacyAuthAllowed()).toThrow(/currently unavailable/i);
 
       process.env.APP_ENV = 'production';
       delete process.env.ALLOW_LEGACY_AUTH;
